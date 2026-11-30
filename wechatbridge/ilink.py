@@ -38,6 +38,10 @@ _DISPLAYABLE_IMAGE_MIMES = frozenset({
 MEDIA_IMAGE = 1
 MEDIA_FILE = 3
 
+# iLink sendtyping status codes (aligned with Tencent openclaw-weixin & Hermes weixin adapter)
+TYPING_START = 1
+TYPING_STOP = 2
+
 
 def media_type_for_path(path: str) -> int:
     """Return MEDIA_IMAGE or MEDIA_FILE for a local path based on guessed MIME.
@@ -283,6 +287,33 @@ class ILinkState:
 # ---------------------------------------------------------------------------
 
 
+class _TypingTicketCache:
+    """Short-lived per-user typing_ticket cache populated by iLink getconfig."""
+
+    def __init__(self) -> None:
+        self._entries: Dict[str, Tuple[str, float]] = {}
+
+    def get(self, user_id: str, ttl: float) -> str:
+        entry = self._entries.get(user_id)
+        if not entry:
+            return ""
+        ticket, ts = entry
+        if (time.monotonic() - ts) < ttl:
+            return ticket
+        self._entries.pop(user_id, None)
+        return ""
+
+    def set(self, user_id: str, ticket: str) -> None:
+        if user_id and ticket:
+            self._entries[user_id] = (ticket, time.monotonic())
+
+    def invalidate(self, user_id: str) -> None:
+        self._entries.pop(user_id, None)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
 class ILinkClient:
     """iLink API client for WeChat ClawBot."""
 
@@ -292,8 +323,10 @@ class ILinkClient:
             follow_redirects=True,
         )
         self.state = ILinkState()
+        self._typing_tickets = _TypingTicketCache()
 
     async def close(self):
+        self._typing_tickets.clear()
         await self.http_client.aclose()
 
     # ---- QR Code Login (no Authorization required) ----
@@ -429,6 +462,126 @@ class ILinkClient:
         except Exception as e:
             logger.exception("Unexpected error in get_updates: %s", e)
             raise
+
+    # ---- Config & Typing indicator (Authorization required) ----
+
+    async def get_config(
+        self,
+        user_id: str,
+        baseurl: str,
+        bot_token: str,
+        context_token: str = "",
+        timeout: float = 5.0,
+    ) -> Dict:
+        """Fetch per-user iLink bot config (including typing_ticket).
+
+        POSTs to {baseurl}/ilink/bot/getconfig with ilink_user_id and optional
+        context_token. Reference: Tencent openclaw-weixin & Hermes weixin adapter.
+        """
+        url = f"{baseurl}/ilink/bot/getconfig"
+        headers = _common_headers(has_auth=True, bot_token=bot_token)
+        body: Dict = {
+            "ilink_user_id": user_id,
+            "base_info": _build_base_info(),
+        }
+        if context_token:
+            body["context_token"] = context_token
+        response = await self.http_client.post(
+            url, headers=headers, json=body, timeout=timeout
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+    async def ensure_typing_ticket(
+        self,
+        user_id: str,
+        baseurl: str,
+        bot_token: str,
+        context_token: str = "",
+    ) -> str:
+        """Return a cached typing_ticket or refresh via getconfig when expired.
+
+        Always refreshes on cache miss — including before TYPING_STOP — so long
+        turns that outlive the TTL can still clear the WeChat typing indicator.
+        """
+        if not user_id or not baseurl or not bot_token:
+            return ""
+        ttl = max(1.0, float(getattr(config, "typing_ticket_ttl", 600.0) or 600.0))
+        cached = self._typing_tickets.get(user_id, ttl)
+        if cached:
+            return cached
+        try:
+            data = await self.get_config(
+                user_id=user_id,
+                baseurl=baseurl,
+                bot_token=bot_token,
+                context_token=context_token,
+            )
+            ticket = str(data.get("typing_ticket") or "").strip()
+            if ticket:
+                self._typing_tickets.set(user_id, ticket)
+                return ticket
+            logger.debug(
+                "getconfig returned no typing_ticket for %s: ret=%s",
+                user_id, data.get("ret"),
+            )
+        except Exception as e:
+            logger.debug("getconfig failed for %s: %s", user_id, e)
+        return ""
+
+    async def send_typing(
+        self,
+        to_user_id: str,
+        baseurl: str,
+        bot_token: str,
+        *,
+        status: int = TYPING_START,
+        context_token: str = "",
+        timeout: float = 3.0,
+    ) -> bool:
+        """Send or clear the native WeChat '对方正在输入...' indicator.
+
+        Best-effort: never raises and never mutates auth state so typing
+        glitches cannot disturb message delivery.
+        """
+        if not to_user_id or not baseurl or not bot_token:
+            return False
+        ticket = await self.ensure_typing_ticket(
+            user_id=to_user_id,
+            baseurl=baseurl,
+            bot_token=bot_token,
+            context_token=context_token,
+        )
+        if not ticket:
+            return False
+
+        url = f"{baseurl}/ilink/bot/sendtyping"
+        headers = _common_headers(has_auth=True, bot_token=bot_token)
+        body = {
+            "ilink_user_id": to_user_id,
+            "typing_ticket": ticket,
+            "status": status,
+            "base_info": _build_base_info(),
+        }
+        try:
+            response = await self.http_client.post(
+                url, headers=headers, json=body, timeout=timeout
+            )
+            response.raise_for_status()
+            data = response.json()
+            ret = data.get("ret", 0) if isinstance(data, dict) else -1
+            if ret != 0:
+                logger.debug(
+                    "sendtyping(status=%s) ret=%s for %s; invalidating ticket cache",
+                    status, ret, to_user_id,
+                )
+                self._typing_tickets.invalidate(to_user_id)
+                return False
+            return True
+        except Exception as e:
+            logger.debug("sendtyping(status=%s) failed for %s: %s", status, to_user_id, e)
+            return False
 
     # ---- Media upload and sending ----
 

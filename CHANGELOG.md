@@ -5,6 +5,14 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-11-30
+
+### Added
+- `agy` 后端新增 `/usage`（及别名 `/quota`）指令支持：通过 headless `agy -p /usage` 查询实时模型剩余配额（5 小时 / 每周窗口与重置时间），并格式化为适配微信窄屏的简洁卡片；异常版式自动原样降级展示。
+- 微信渠道新增原生「对方正在输入…」状态提示（参考 OpenClaw / Hermes iLink 协议）：在 `ILinkClient` 实现 `getconfig`（按用户缓存 `typing_ticket`，过期或 `ret != 0` 自动刷新，确保长任务结束也能正常取消）与 `sendtyping`（`status=1/2`）。
+- 在消息等待处理、多段回复与附件回传期间周期性续发输入状态（默认每 4.5 秒），在回复发完、异常退出、任务取消或等待危险操作确认前立即发送 `status=2` 取消；纯本地毫秒级快指令（如 `/help`、`/version`、`/clear`）不触发以避免闪屏。
+- 新增配置项：`WECHATBRIDGE_TYPING_INDICATOR`（默认 `true`）、`WECHATBRIDGE_TYPING_INTERVAL`（默认 `4.5`）、`WECHATBRIDGE_TYPING_TICKET_TTL`（默认 `600`）。
+
 ## [1.11.0] - 2026-11-30
 
 ### Added

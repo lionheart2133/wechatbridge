@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import base64
 import contextvars
+import inspect
 import logging
 import os
 import stat
@@ -19,7 +20,7 @@ from io import StringIO
 
 from . import __version__
 from .config import config, ensure_runtime_dirs
-from .ilink import ILinkClient
+from .ilink import ILinkClient, TYPING_START, TYPING_STOP
 from .runner_common import (
     KNOWN_BACKENDS,
     MAX_ADD_DIRS,
@@ -254,6 +255,141 @@ async def _progress_notice_watcher(
         raise  # normal path: task finished before the delay
     except Exception as e:
         logger.debug("进度提示发送失败 from=%s: %s", from_user, e)
+
+
+# Instant local slash commands that answer in milliseconds without calling any
+# CLI subprocess or network API — skip typing indicator to avoid brief flashes.
+_INSTANT_SLASH_CMDS = frozenset({
+    "/help", "/version", "/clear", "/new", "/fast", "/planning",
+    "/backend", "/add-dir", "/persona", "/mcp",
+    "/exit", "/quit", "/logout",
+})
+
+
+def _is_instant_slash_command(text: str) -> bool:
+    """Return True if *text* is a pure local slash command that returns immediately."""
+    stripped = (text or "").strip()
+    if not stripped.startswith("/"):
+        return False
+    parts = stripped.split(maxsplit=1)
+    cmd = parts[0].lower()
+    args = parts[1].strip() if len(parts) > 1 else ""
+    if cmd in _INSTANT_SLASH_CMDS:
+        return True
+    if cmd == "/model" and not args:
+        return True
+    return False
+
+
+def _client_supports_typing(client) -> bool:
+    """True when *client* implements an async ``send_typing`` method."""
+    fn = getattr(client, "send_typing", None)
+    return fn is not None and inspect.iscoroutinefunction(fn)
+
+
+class _TypingController:
+    """Per-message typing indicator keepalive bound to a message lifecycle.
+
+    Periodically sends ``TYPING_START`` while processing or delivering replies/
+    artifacts, and sends a best-effort ``TYPING_STOP`` once the turn settles,
+    cancels, or pauses for user confirmation.
+    """
+
+    def __init__(
+        self,
+        client: ILinkClient,
+        from_user: str,
+        context_token: str,
+        *,
+        interval: float | None = None,
+    ) -> None:
+        self.client = client
+        self.from_user = from_user
+        self.context_token = context_token
+        raw_interval = (
+            interval
+            if interval is not None
+            else getattr(config, "typing_interval", 4.5)
+        )
+        try:
+            self.interval = max(2.0, float(raw_interval))
+        except (TypeError, ValueError):
+            self.interval = 4.5
+        self._task: asyncio.Task | None = None
+        self._started = False
+        self._stopped = False
+
+    def start(self) -> None:
+        """Start periodic TYPING_START heartbeats (idempotent)."""
+        if self._started or self._stopped:
+            return
+        if not getattr(config, "typing_indicator", True):
+            return
+        if not self.from_user or not self.context_token:
+            return
+        if not _client_supports_typing(self.client):
+            return
+        self._started = True
+        self._task = asyncio.create_task(self._keepalive_loop())
+
+    async def _send_status(self, status: int, timeout: float) -> None:
+        baseurl = getattr(getattr(self.client, "state", None), "baseurl", "")
+        bot_token = getattr(getattr(self.client, "state", None), "bot_token", "")
+        if not baseurl or not bot_token:
+            return
+        try:
+            await asyncio.wait_for(
+                self.client.send_typing(
+                    to_user_id=self.from_user,
+                    baseurl=baseurl,
+                    bot_token=bot_token,
+                    status=status,
+                    context_token=self.context_token,
+                ),
+                timeout=timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("typing status=%s failed from=%s: %s", status, self.from_user, e)
+
+    async def _keepalive_loop(self) -> None:
+        tick_timeout = min(3.5, max(0.5, self.interval - 0.5))
+        try:
+            while True:
+                await self._send_status(TYPING_START, timeout=tick_timeout)
+                await asyncio.sleep(self.interval)
+        except asyncio.CancelledError:
+            return
+
+    async def stop(self) -> None:
+        """Cancel the heartbeat loop and best-effort clear WeChat typing status."""
+        if self._stopped:
+            return
+        self._stopped = True
+        if not self._started:
+            return
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                pass
+        try:
+            await self._send_status(TYPING_STOP, timeout=1.5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+
+_typing_ctrl_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "wechatbridge_typing_ctrl", default=None
+)
 
 
 class SlotReacquireTimeout(Exception):
@@ -511,6 +647,9 @@ async def _maybe_handle_price(
         return False
 
     logger.info("比价触发 from=%s: kind=%s", from_user, trigger["kind"])
+    typing_ctrl = _typing_ctrl_ctx.get()
+    if typing_ctrl is not None:
+        typing_ctrl.start()
     reply = await handle_price_query(trigger)
     success = await client.send_message(
         to_user_id=from_user,
@@ -844,6 +983,10 @@ async def gate_and_run(
     the stored/executed prompt remains ``prompt`` (execution path unchanged).
     """
     if is_dangerous(prompt):
+        # Pause/clear "typing..." before waiting for user's confirmation reply.
+        typing_ctrl = _typing_ctrl_ctx.get()
+        if typing_ctrl is not None:
+            await typing_ctrl.stop()
         expire_at = time.time() + config.pending_confirm_ttl
         pending_confirms[from_user] = {
             "prompt": prompt,
@@ -1118,9 +1261,8 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
         from_user, msg.get("message_type", 0), len(item_list),
     )
 
-    # Long-task progress notice: one-shot watcher bound to this message's
-    # lifecycle — created before any work, cancelled in finally so no
-    # background task is left behind on any return path.
+    # Long-task progress notice & native typing indicator: both are bound to
+    # this message's lifecycle and cleaned up in finally on every return path.
     _progress_task = (
         asyncio.create_task(
             _progress_notice_watcher(
@@ -1131,6 +1273,8 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
         if config.progress_notice
         else None
     )
+    typing_ctrl = _TypingController(client, from_user, context_token)
+    typing_token = _typing_ctrl_ctx.set(typing_ctrl)
     try:
         await _process_message_impl(client, msg)
     finally:
@@ -1142,6 +1286,13 @@ async def process_message(client: ILinkClient, msg: dict) -> None:
                 pass
             except Exception:
                 pass
+        try:
+            await typing_ctrl.stop()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        _typing_ctrl_ctx.reset(typing_token)
 
 
 async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
@@ -1227,6 +1378,9 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
             del pending_confirms[from_user]
             if image_media or file_media:
                 logger.info("确认回复携带媒体，媒体部分被忽略 from=%s", from_user)
+            typing_ctrl = _typing_ctrl_ctx.get()
+            if typing_ctrl is not None:
+                typing_ctrl.start()
             reply, artifacts = await _run_llm_with_guard(
                 client, from_user, context_token, pending["prompt"],
             )
@@ -1273,6 +1427,9 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
             reply = format_error("图片处理失败", "图片信息不完整，请重新发。")
             logger.warning("图片缺少 aes_key from=%s", from_user)
         else:
+            typing_ctrl = _typing_ctrl_ctx.get()
+            if typing_ctrl is not None:
+                typing_ctrl.start()
             try:
                 # Download CDN image and AES decrypt → plaintext bytes
                 plain_bytes = await client.download_and_decrypt_media(image_media)
@@ -1332,6 +1489,9 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
             reply = format_error("文件处理失败", "文件信息不完整，请重新发。")
             logger.warning("文件缺少 aes_key from=%s", from_user)
         else:
+            typing_ctrl = _typing_ctrl_ctx.get()
+            if typing_ctrl is not None:
+                typing_ctrl.start()
             try:
                 plain_bytes = await client.download_and_decrypt_media(file_media)
 
@@ -1399,6 +1559,9 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
     elif has_voice:
         if voice_text.strip():
             logger.info("语音转文字 from=%s: %.100s", from_user, voice_text.strip())
+            typing_ctrl = _typing_ctrl_ctx.get()
+            if typing_ctrl is not None:
+                typing_ctrl.start()
             result = await gate_and_run(client, from_user, context_token, voice_text.strip())
             if result is None:
                 return
@@ -1445,11 +1608,18 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
         # Slash command interception
         if text.startswith("/"):
             logger.info("Slash command from=%s: %.200s", from_user, text)
+            if not _is_instant_slash_command(text):
+                typing_ctrl = _typing_ctrl_ctx.get()
+                if typing_ctrl is not None:
+                    typing_ctrl.start()
             handled = await _handle_slash(client, text, from_user, context_token)
             if handled is _HANDLED:
                 return
             if handled is None:
                 # D class: passthrough — run CLI normally
+                typing_ctrl = _typing_ctrl_ctx.get()
+                if typing_ctrl is not None:
+                    typing_ctrl.start()
                 result = await gate_and_run(client, from_user, context_token, text)
                 if result is None:
                     return
@@ -1460,6 +1630,9 @@ async def _process_message_impl(client: ILinkClient, msg: dict) -> None:
             else:
                 reply = handled
         else:
+            typing_ctrl = _typing_ctrl_ctx.get()
+            if typing_ctrl is not None:
+                typing_ctrl.start()
             result = await gate_and_run(client, from_user, context_token, text)
             if result is None:
                 return

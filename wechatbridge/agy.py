@@ -3,6 +3,7 @@ agy CLI runner with per-user session isolation, output cleanup, and timeout prot
 """
 
 import asyncio
+from datetime import datetime
 import json
 import logging
 import os
@@ -605,6 +606,7 @@ def _cmd_help() -> str:
         "- `/persona <内容>` — 设置你专属的人格文档（另有 show / clear / reset）",
         "",
         "**其他**",
+        "- `/usage`（或 `/quota`）— 查看模型剩余配额",
         "- `/help` — 显示本帮助",
         "- `/version` — 查看版本与更新状态",
     ]
@@ -844,6 +846,102 @@ async def _cmd_model(args: str, user_id: str) -> str:
     return f"❌ **模型不存在** ❌\n\n`{name}`"
 
 
+_USAGE_WINDOW_LABELS = {
+    "five hour limit remaining": "5小时剩余",
+    "weekly limit remaining": "每周剩余",
+}
+
+_USAGE_PERCENT_RE = re.compile(r"^\d+(?:\.\d+)?%$")
+
+
+def _format_reset_time(raw_reset: str) -> str:
+    """Format reset timestamp for WeChat display (convert ISO-8601 UTC to local time)."""
+    ts = (raw_reset or "").strip()
+    if not ts or ts.startswith("1970-01-01"):
+        return ""
+    if ts.endswith("Z"):
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+            tz_name = dt.tzname() or ""
+            return f"{dt.strftime('%Y-%m-%d %H:%M')} {tz_name}".strip()
+        except ValueError:
+            pass
+    return ts
+
+
+def _format_agy_usage(raw_output: str) -> str:
+    """Format ``agy -p /usage`` tabular output into a compact WeChat-friendly card.
+
+    Supports both non-TTY TSV output (``Group\\tWindow\\t74%\\t2026-11-30T07:34:48Z``)
+    and space-aligned TTY output (``Group  Window  78%  2026-11-30 15:34 HKT``).
+
+    If upstream changes its format and no quota rows parse, falls back to
+    returning the cleaned output verbatim so information is never lost.
+    """
+    text = (raw_output or "").strip()
+    if not text:
+        return EMPTY_REPLY
+
+    groups: dict[str, list[tuple[str, str, str]]] = {}
+    extra_lines: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.rstrip(":").lower() == "quota":
+            continue
+        cols = [c.strip() for c in re.split(r"\t+|\s{2,}", line) if c.strip()]
+        if len(cols) >= 3 and _USAGE_PERCENT_RE.match(cols[2]):
+            group = cols[0]
+            window = cols[1]
+            pct = cols[2]
+            reset_at = cols[3] if len(cols) >= 4 else ""
+            groups.setdefault(group, []).append((window, pct, reset_at))
+        else:
+            extra_lines.append(line)
+
+    if not groups:
+        return f"📊 **模型配额 (agy)** 📊\n\n{text}"
+
+    lines = ["📊 **模型配额 (agy)** 📊"]
+    for group, rows in groups.items():
+        lines.append("")
+        lines.append(f"**{group}**")
+        # Show shorter window (Five Hour) before longer window (Weekly) when both exist
+        ordered = sorted(
+            rows,
+            key=lambda r: (
+                0 if "five hour" in r[0].lower() else (1 if "weekly" in r[0].lower() else 2),
+                r[0].lower(),
+            ),
+        )
+        for window, pct, reset_at in ordered:
+            label = _USAGE_WINDOW_LABELS.get(window.lower(), window)
+            display_reset = _format_reset_time(reset_at)
+            if not display_reset:
+                suffix = "（未开始计时）" if pct == "100%" else ""
+            else:
+                suffix = f"（重置：{display_reset}）"
+            lines.append(f"- {label}：`{pct}`{suffix}")
+
+    if extra_lines:
+        lines.append("")
+        lines.extend(extra_lines)
+
+    return "\n".join(lines)
+
+
+async def _cmd_usage(user_id: str) -> str:
+    """Handle /usage (and /quota): query live agy model quotas via headless CLI."""
+    output = await _run_agy_subcommand(["-p", "/usage", "--print-timeout", "25s"], user_id)
+    if not output or output == EMPTY_REPLY:
+        return EMPTY_REPLY
+    if output.startswith("[error]") or is_bridge_formatted_reply(output):
+        return output
+    return _format_agy_usage(output)
+
+
 async def handle_slash_command(text: str, user_id: str) -> str | None:
     """Handle /-slash commands from WeChat messages.
 
@@ -878,7 +976,7 @@ async def handle_slash_command(text: str, user_id: str) -> str | None:
         "/hooks", "/keybindings", "/permissions", "/statusline",
         "/copy", "/open", "/rename", "/fork", "/branch", "/rewind", "/undo",
         "/resume", "/switch", "/conversation", "/title", "/feedback",
-        "/usage", "/quota", "/credits", "/skills",
+        "/credits", "/skills",
     })
     if cmd in C_CMDS:
         return (
@@ -913,6 +1011,9 @@ async def handle_slash_command(text: str, user_id: str) -> str | None:
 
     if cmd == "/models":
         return await _run_agy_subcommand(["models"], user_id)
+
+    if cmd in ("/usage", "/quota"):
+        return await _cmd_usage(user_id)
 
     if cmd == "/persona":
         return handle_persona(args, user_id)

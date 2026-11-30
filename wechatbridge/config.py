@@ -406,6 +406,14 @@ class AppConfig:
     progress_notice: bool = os.getenv("WECHATBRIDGE_PROGRESS_NOTICE", "true").lower() not in ("0", "false", "no")
     progress_notice_delay: float = _env_float("WECHATBRIDGE_PROGRESS_NOTICE_DELAY", 30.0)
 
+    # Typing indicator ("对方正在输入..."): keeps WeChat chat showing typing status
+    # while a message is being processed or delivered (default ON).
+    typing_indicator: bool = os.getenv("WECHATBRIDGE_TYPING_INDICATOR", "true").lower() not in ("0", "false", "no")
+    # Heartbeat interval (seconds) for refreshing typing status (WeChat expires it in ~5-10s).
+    typing_interval: float = _env_float("WECHATBRIDGE_TYPING_INTERVAL", 4.5)
+    # Cache TTL (seconds) for iLink getconfig typing_ticket per user.
+    typing_ticket_ttl: float = _env_float("WECHATBRIDGE_TYPING_TICKET_TTL", 600.0)
+
     # Upstream throttle guard (process-wide, covers agy/grok/codex)
     # Extra retries after the first attempt for short-window throttle (default 2 → 3 total)
     upstream_retry_max: int = _env_int("WECHATBRIDGE_UPSTREAM_RETRY_MAX", 2)
