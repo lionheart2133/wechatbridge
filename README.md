@@ -25,7 +25,7 @@ WeChatBridge runs in the background and keeps long-polling WeChat for new messag
 flowchart LR
     A["📱 Personal WeChat<br/>text / voice / image / file"] <--> B["WeChat iLink<br/>long-poll, no public IP"]
     B <--> C["🌉 WeChatBridge"]
-    C <--> D["🤖 CLI Agents<br/>agy / codex / grok / dsh / pig"]
+    C <--> D["🤖 CLI Agents<br/>agy / codex / grok / dsh / pig / hermes"]
     D --> E["📦 Generated files<br/>≤100MB via CDN"]
     E -.-> A
 ```
@@ -37,7 +37,7 @@ flowchart LR
 | | |
 |---|---|
 | 📱 **Scan & connect in seconds** | Official iLink long-poll on your personal WeChat — free, no public IP, no enterprise WeChat account |
-| 🔀 **5 backends, hot-swap** | `/backend` switches `agy` / `codex` / `grok` / `dsh` / `pig` at runtime — no restart, per-user workspace & history |
+| 🔀 **6 backends, hot-swap** | `/backend` switches `agy` / `codex` / `grok` / `dsh` / `pig` / `hermes` at runtime — no restart, per-user workspace & history |
 | 🎤 **Full duplex media** | Voice auto-transcribed; images/files fed straight to the agent; generated files come back over encrypted CDN (100MB cap) |
 | 🛡️ **Danger gate** | Your *prompt* is keyword-checked (`rm -rf /`, `mkfs`…) and needs a confirm token before it runs — it does not gate the agent's own tool calls afterward, so trusted users only |
 | ⚡ **Concurrent & RAM-friendly** | Per-user serial queue, global concurrency cap, built-in systemd cgroup memory-limit template |
@@ -60,7 +60,7 @@ wechatbridge --version
 mkdir -p ~/.config/wechatbridge
 curl -o ~/.config/wechatbridge/.env https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/wechatbridge.env.example
 # if your backend isn't agy:
-echo 'WECHATBRIDGE_BACKEND=grok' >> ~/.config/wechatbridge/.env   # or codex / dsh / pig
+echo 'WECHATBRIDGE_BACKEND=grok' >> ~/.config/wechatbridge/.env   # or codex / dsh / pig / hermes
 ```
 
 > [!TIP]
@@ -81,8 +81,8 @@ Send these in WeChat; most are answered by the bridge itself — `/model`, `/mod
 | Command | What it does |
 |---|---|
 | `/help` | List commands supported by your current backend |
-| `/backend agy\|codex\|grok\|dsh\|pig` | Switch agent (no arg = show current); a real switch starts a fresh session |
-| `/model <name>` | Change model — validated against the CLI's live list (`/models` to browse); pig: `gemini-web/gemini-4-neon` + `:low/:medium/:high` |
+| `/backend agy\|codex\|grok\|dsh\|pig\|hermes` | Switch agent (no arg = show current); a real switch starts a fresh session |
+| `/model <name>` | Change model — agy/grok/codex validate against the CLI's live list (`/models` to browse); pig: `gemini-web/gemini-4-neon` + `:low/:medium/:high`; hermes passes the model name straight to Hermes config (`/model default` to clear) |
 | `/new` or `/clear` | Start a fresh conversation |
 | `/fast`, `/planning` | Toggle low-effort / planning mode (`on`/`off`, bare repeats flip it) |
 | `/persona <text>` | Set your agent persona (`show` / `clear` / `reset`) |
@@ -103,7 +103,7 @@ Everything else you might need, tucked away.
 <a id="backend-setup"></a>
 
 <details>
-<summary><b>Backend Setup (agy / codex / grok / dsh / pig)</b></summary>
+<summary><b>Backend Setup (agy / codex / grok / dsh / pig / hermes)</b></summary>
 
 Install at least one backend CLI and sign in once on the host. `agy` is the default; switch anytime per user with `/backend`, or set the global default with `WECHATBRIDGE_BACKEND`.
 
@@ -114,10 +114,11 @@ Install at least one backend CLI and sign in once on the host. `agy` is the defa
 | **codex** | [Codex CLI](https://developers.openai.com/codex/cli) | `codex login` (or `CODEX_API_KEY`) | Implemented & tested; verify in your own setup |
 | **grok** | [Grok Build](https://docs.x.ai/build/overview) | `grok login` (or `XAI_API_KEY`) | Implemented & tested; verify in your own setup |
 | **dsh** | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md) | `dsh login` | Contributed by [@KOP-XIAO](https://github.com/dorokuma/wechatbridge/pull/3) & verified on real hardware; needs `PyYAML`; windowed memory by default or true persistent sessions via `WECHATBRIDGE_DSH_RESUME=true` + the `dsh-bridge-runner` plugin in your own headless profile (not shipped) |
+| **hermes** | Hermes Agent CLI (`hermes`) | Host `~/.hermes` config | Requires local `hermes-gateway` to be running (returns an actionable error if stopped); model names follow Hermes's own config (`/model <name>` overrides, `/fast` maps to `--reasoning low`); resumes per-user titled sessions |
 
-Key env knobs: `AGY_BIN_PATH` / `GROK_BIN_PATH` / `CODEX_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH` (binary paths), `AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT` (run timeouts), `WECHATBRIDGE_MAGPIE_BASE_URL` (pig upstream, `https://` or loopback only), `WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_HOST_HOME` (credential & profile home resolution for service-user deployments).
+Key env knobs: `AGY_BIN_PATH` / `GROK_BIN_PATH` / `CODEX_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH` / `HERMES_BIN_PATH` (binary paths), `AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT` / `HERMES_TIMEOUT` (run timeouts), `WECHATBRIDGE_MAGPIE_BASE_URL` (pig upstream, `https://` or loopback only), `WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_HOST_HOME` (credential & profile home resolution for service-user deployments).
 
-Each WeChat user runs with `HOME` pointed at their own session directory — model, effort, mode and persona are remembered per backend; auth files like `~/.codex/auth.json` are symlinked in from the host and atomically copied back when the CLI refreshes them, so renewed tokens are never clobbered.
+Each WeChat user runs with `HOME` pointed at their own session directory (**exception for `hermes`**: `hermes` needs host `~/.hermes` and the local gateway, so its child process restores `HOME` to the host home `WECHATBRIDGE_HOST_HOME` / `~` while keeping `cwd` pinned to the per-user session directory) — model, effort, mode and persona are remembered per backend; auth files like `~/.codex/auth.json` are symlinked in from the host and atomically copied back when the CLI refreshes them, so renewed tokens are never clobbered.
 
 </details>
 
@@ -136,6 +137,8 @@ Config file load order: `$WECHATBRIDGE_ENV_FILE` → `$XDG_CONFIG_HOME/wechatbri
 | `DSH_BIN_PATH` | `dsh` | path to the dsh binary |
 | `PIG_BIN_PATH` | `pig` | path to the pig binary |
 | `PIG_TIMEOUT` | `570` | pig CLI run timeout in seconds (aligned with the Magpie upstream stream deadline) |
+| `HERMES_BIN_PATH` | `hermes` | path to the hermes binary (requires local `hermes-gateway` running) |
+| `HERMES_TIMEOUT` | `600` | hermes CLI run timeout in seconds |
 | `WECHATBRIDGE_MAGPIE_BASE_URL` | _built-in_ | Magpie OpenAI-compatible base URL for pig; unset falls back to the built-in upstream (only `https://` or loopback `http://` allowed) |
 | `WECHATBRIDGE_MAGPIE_API_KEY` | _empty_ | Magpie API key for pig (also read from `MAGPIE_API_KEY`; injected into the pig child, never persisted) |
 | `DSH_PROFILE` | `headless` | dsh profile booted for one-shot tasks |
@@ -144,9 +147,9 @@ Config file load order: `$WECHATBRIDGE_ENV_FILE` → `$XDG_CONFIG_HOME/wechatbri
 | `WECHATBRIDGE_DSH_MEMORY_CHARS` | `6000` | dsh backend: max chars of injected memory context |
 | `WECHATBRIDGE_DSH_RESUME` | `false` | dsh backend: true persistent-session mode (one resumed session per user); requires the dsh-bridge-runner plugin in the headless profile; skips windowed memory |
 | `WECHATBRIDGE_DSH_HOME` | _empty_ | explicit `DSH_HOME` for the dsh child; set = dedicated home + auto session cleanup, unset = fall back to `WECHATBRIDGE_HOST_HOME/.dsh` or `~/.dsh` |
-| `WECHATBRIDGE_HOST_HOME` | _empty_ | host home override for service-user deployments; fallback base for `~/.grok`, `~/.codex`, `~/.dsh` |
+| `WECHATBRIDGE_HOST_HOME` | _empty_ | host home override for service-user deployments; fallback base for `~/.grok`, `~/.codex`, `~/.dsh`, and child `HOME` for `hermes` |
 | `WECHATBRIDGE_DSH_STATE_DIR` | _derived_ | bridge-private dsh state dir (memory JSONL + persistent session IDs; default `~/.local/share/wechatbridge/<instance>/dsh_state`) |
-| `WECHATBRIDGE_BACKEND` | `agy` | global default backend (`agy` / `grok` / `codex` / `dsh` / `pig`; `/backend` overrides per user) |
+| `WECHATBRIDGE_BACKEND` | `agy` | global default backend (`agy` / `grok` / `codex` / `dsh` / `pig` / `hermes`; `/backend` overrides per user) |
 | `WECHATBRIDGE_INSTANCE` | `default` | instance name; state / session / QR paths derive from it |
 | `WECHATBRIDGE_ALLOWED_SENDERS` | _empty_ | comma-separated WeChat IDs; `*` = allow all; empty = only `WECHATBRIDGE_ADMINS` users (deny all if that is empty too) |
 | `AGY_TIMEOUT` | `600` | CLI run timeout in seconds (agy / grok / codex) |
@@ -263,7 +266,7 @@ What the bridge actually enforces — read this before exposing it to anyone:
 - **Inbound media:** size-capped (default 20 MB), streamed, CDN hosts allowlisted, AES-128-ECB decrypt; a missing `aes_key` returns a clear error.
 - **Outbound artifacts:** only from the allowed per-user tree, `realpath`-checked, capped at `WECHATBRIDGE_MAX_OUTBOUND_BYTES`. The credential scanner also blocks files containing host OAuth tokens or `MAGPIE_API_KEY` material.
 - **Concurrency:** global slot cap (`WECHATBRIDGE_MAX_CONCURRENT`, default 4); a queued message does not hold a slot, different users run in parallel.
-- **Isolation:** each user's child runs with `HOME` (and `USERPROFILE` on Windows) pointed at their session dir; common secret-style env vars are stripped before spawning.
+- **Isolation:** each user's child runs with `HOME` (and `USERPROFILE` on Windows) pointed at their session dir (exception: `hermes` restores `HOME` to the host home so it can read `~/.hermes`, while keeping `cwd` in the user's session dir); common secret-style env vars are stripped before spawning.
 - **Retention:** session temps and dialogue history use separate TTLs (`WECHATBRIDGE_SESSION_RETENTION_DAYS`, `WECHATBRIDGE_HISTORY_RETENTION_DAYS`); prefs and auth survive. Runtime dirs prefer `0700`, token/QR files `0600` (Unix; Windows relies on NTFS ACLs).
 - **Long replies** are chunked (`WECHATBRIDGE_MESSAGE_CHUNK`, default 2000 chars).
 - **dsh-specific:** private state (`dsh_memory.jsonl`, session IDs) lives outside the child session tree so one-level `../` can't reach it — but two-level traversal still can, and that is accepted on purpose. Same trust model: trusted users only.

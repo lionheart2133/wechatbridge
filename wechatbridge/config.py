@@ -201,9 +201,9 @@ class AppConfig:
     # iLink base URL (no trailing slash)
     ilink_base_url: str = os.getenv("ILINK_BASE_URL", "https://ilinkai.weixin.qq.com")
 
-    # Active CLI backend: "agy", "grok", "codex", "dsh", or "pig" (global default, can be overridden per-user via /backend)
+    # Active CLI backend: "agy", "grok", "codex", "dsh", "pig", or "hermes" (global default, can be overridden per-user via /backend)
     backend: str = os.getenv("WECHATBRIDGE_BACKEND", "agy").lower()
-    if backend not in ("agy", "grok", "codex", "dsh", "pig"):
+    if backend not in ("agy", "grok", "codex", "dsh", "pig", "hermes"):
         logger.warning("Unknown backend %r, falling back to 'agy'", backend)
         backend = "agy"
 
@@ -221,6 +221,12 @@ class AppConfig:
 
     # pig CLI binary path
     pig_binary_path: str = os.getenv("PIG_BIN_PATH", "pig")  # default assumes in PATH
+
+    # hermes (Hermes Agent) CLI binary path
+    hermes_binary_path: str = os.getenv("HERMES_BIN_PATH", "hermes")  # default assumes in PATH
+
+    # hermes execution timeout (seconds)
+    hermes_timeout: int = _env_int("HERMES_TIMEOUT", 600)
 
     # pig execution timeout (seconds). Aligned with Magpie upstream stream
     # idle timeout (570000 ms); raise to ~585 to prefer the remote 504.

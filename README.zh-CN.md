@@ -25,7 +25,7 @@ WeChatBridge 在后台常驻，通过腾讯官方 iLink 通道长轮询收消息
 flowchart LR
     A["📱 个人微信<br/>文字 / 语音 / 图片 / 文件"] <--> B["微信 iLink<br/>长轮询 · 无需公网 IP"]
     B <--> C["🌉 WeChatBridge"]
-    C <--> D["🤖 CLI 后端<br/>agy / codex / grok / dsh / pig"]
+    C <--> D["🤖 CLI 后端<br/>agy / codex / grok / dsh / pig / hermes"]
     D --> E["📦 生成的文件<br/>≤100MB 经 CDN 回传"]
     E -.-> A
 ```
@@ -37,7 +37,7 @@ flowchart LR
 | | |
 |---|---|
 | 📱 **扫码即连** | 官方 iLink 长轮询，个人微信直接用——免费、零公网 IP、零企业微信资质 |
-| 🔀 **5 套后端热切换** | `/backend` 在 `agy` / `codex` / `grok` / `dsh` / `pig` 间秒切——免重启，工作区与历史按微信用户隔离 |
+| 🔀 **6 套后端热切换** | `/backend` 在 `agy` / `codex` / `grok` / `dsh` / `pig` / `hermes` 间秒切——免重启，工作区与历史按微信用户隔离 |
 | 🎤 **全媒体双向收发** | 语音自动转文字、图片/文件直喂 Agent、AI 生成的文件经加密 CDN 自动发回微信（默认上限 100MB） |
 | 🛡️ **高危命令闸门** | 仅对**你发的 prompt** 做关键词检查（`rm -rf /`、`mkfs`…），命中需回复确认口令才放行——不拦截 Agent 随后自行发起的工具执行，只适合可信用户 |
 | ⚡ **并发与小内存友好** | 单用户串行队列、全局并发上限、内置 systemd cgroup 内存保护模板 |
@@ -60,7 +60,7 @@ wechatbridge --version
 mkdir -p ~/.config/wechatbridge
 curl -o ~/.config/wechatbridge/.env https://raw.githubusercontent.com/dorokuma/wechatbridge/main/deploy/wechatbridge.env.example
 # 如果用的不是 agy：
-echo 'WECHATBRIDGE_BACKEND=grok' >> ~/.config/wechatbridge/.env   # 或 codex / dsh / pig
+echo 'WECHATBRIDGE_BACKEND=grok' >> ~/.config/wechatbridge/.env   # 或 codex / dsh / pig / hermes
 ```
 
 > [!TIP]
@@ -81,8 +81,8 @@ wechatbridge
 | 指令 | 作用 |
 |---|---|
 | `/help` | 列出当前后端支持的指令 |
-| `/backend agy\|codex\|grok\|dsh\|pig` | 切换引擎（不带参数查看当前）；真切换会起新会话 |
-| `/model <名称>` | 换模型——对照 CLI 实时列表校验（`/models` 看可用项）；pig 固定 `gemini-web/gemini-4-neon`，可加 `:low/:medium/:high` 调思考强度 |
+| `/backend agy\|codex\|grok\|dsh\|pig\|hermes` | 切换引擎（不带参数查看当前）；真切换会起新会话 |
+| `/model <名称>` | 换模型——agy/grok/codex 对照 CLI 实时列表校验（`/models` 看可用项）；pig 固定 `gemini-web/gemini-4-neon`，可加 `:low/:medium/:high` 调思考强度；hermes 直接透传模型名走 Hermes 自身配置（`/model default` 恢复默认） |
 | `/new` 或 `/clear` | 开新对话 |
 | `/fast`、`/planning` | 低推理开销 / 只读规划模式开关（可带 `on`/`off`，无参再按一次关闭） |
 | `/persona <内容>` | 设助手人格（`show` / `clear` / `reset`） |
@@ -103,7 +103,7 @@ wechatbridge
 <a id="各后端配置说明"></a>
 
 <details>
-<summary><b>各后端配置说明（agy / codex / grok / dsh / pig）</b></summary>
+<summary><b>各后端配置说明（agy / codex / grok / dsh / pig / hermes）</b></summary>
 
 至少装一个后端 CLI 并在宿主机登录一次。默认 `agy`；随时可在微信里用 `/backend` 按用户切换，全局默认用 `WECHATBRIDGE_BACKEND` 设。
 
@@ -114,10 +114,11 @@ wechatbridge
 | **codex** | [Codex CLI](https://developers.openai.com/codex/cli) | `codex login`（或 `CODEX_API_KEY`） | 已实现并有测试，依赖前请先自行实测 |
 | **grok** | [Grok Build](https://docs.x.ai/build/overview) | `grok login`（或 `XAI_API_KEY`） | 已实现并有测试，依赖前请先自行实测 |
 | **dsh** | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md) | `dsh login` | 由 [@KOP-XIAO](https://github.com/dorokuma/wechatbridge/pull/3) 贡献并在真机验证；需要 `PyYAML`；默认窗口记忆，也可 `WECHATBRIDGE_DSH_RESUME=true` 开启常驻会话（需在自己的 headless profile 挂载 `dsh-bridge-runner` 插件，本仓库不附带） |
+| **hermes** | Hermes Agent CLI (`hermes`) | 宿主机 `~/.hermes` 配置 | 依赖本机 `hermes-gateway` 常驻运行（未启动时返回友好提示）；模型名直接走 Hermes 配置（`/model <名称>` 覆盖，`/fast` 切换 `--reasoning low`）；按微信用户会话标题续聊 |
 
-常用环境变量：`AGY_BIN_PATH` / `GROK_BIN_PATH` / `CODEX_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH`（二进制路径）、`AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT`（执行超时）、`WECHATBRIDGE_MAGPIE_BASE_URL`（pig 上游，仅允许 `https://` 或回环 `http://`）、`WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_HOST_HOME`（服务用户部署时的凭证与 profile 目录解析）。
+常用环境变量：`AGY_BIN_PATH` / `GROK_BIN_PATH` / `CODEX_BIN_PATH` / `DSH_BIN_PATH` / `PIG_BIN_PATH` / `HERMES_BIN_PATH`（二进制路径）、`AGY_TIMEOUT` / `DSH_TIMEOUT` / `PIG_TIMEOUT` / `HERMES_TIMEOUT`（执行超时）、`WECHATBRIDGE_MAGPIE_BASE_URL`（pig 上游，仅允许 `https://` 或回环 `http://`）、`WECHATBRIDGE_DSH_HOME` / `WECHATBRIDGE_HOST_HOME`（服务用户部署时的凭证与 profile 目录解析）。
 
-每个微信用户运行时 `HOME` 指到自己的会话目录——模型、推理强度、模式和人格按后端分别记忆；`~/.codex/auth.json` 这类凭证以软链挂进会话目录，CLI 刷新 token 时桥会原子写回宿主，新凭证不会被旧副本覆盖。
+每个微信用户运行时 `HOME` 指到自己的会话目录（**`hermes` 例外**：`hermes` 需读取宿主机 `~/.hermes` 并连接本地 gateway，因此子进程 `HOME` 保留为宿主家目录 `WECHATBRIDGE_HOST_HOME` / `~`，`cwd` 仍锁定在用户会话目录）——模型、推理强度、模式和人格按后端分别记忆；`~/.codex/auth.json` 这类凭证以软链挂进会话目录，CLI 刷新 token 时桥会原子写回宿主，新凭证不会被旧副本覆盖。
 
 </details>
 
@@ -136,6 +137,8 @@ wechatbridge
 | `DSH_BIN_PATH` | `dsh` | dsh 可执行文件路径 |
 | `PIG_BIN_PATH` | `pig` | pig 可执行文件路径 |
 | `PIG_TIMEOUT` | `570` | pig CLI 执行超时秒数（对齐 Magpie 上游流式截止） |
+| `HERMES_BIN_PATH` | `hermes` | hermes 可执行文件路径（依赖本机 `hermes-gateway` 在跑） |
+| `HERMES_TIMEOUT` | `600` | hermes CLI 执行超时秒数 |
 | `WECHATBRIDGE_MAGPIE_BASE_URL` | _内置_ | pig 后端的 Magpie OpenAI-compatible base URL；未设时使用内置上游（仅允许 `https://` 或回环 `http://`） |
 | `WECHATBRIDGE_MAGPIE_API_KEY` | _空_ | pig 后端的 Magpie API key（也读 `MAGPIE_API_KEY`；注入 pig 子进程，不落盘） |
 | `DSH_PROFILE` | `headless` | dsh 单轮任务启动的 profile |
@@ -144,9 +147,9 @@ wechatbridge
 | `WECHATBRIDGE_DSH_MEMORY_CHARS` | `6000` | dsh 后端：注入记忆上下文的字符上限 |
 | `WECHATBRIDGE_DSH_RESUME` | `false` | dsh 后端：常驻会话模式（每用户一个会话持续恢复）；需在 headless profile 挂载 dsh-bridge-runner 插件；启用时跳过窗口记忆 |
 | `WECHATBRIDGE_DSH_HOME` | _空_ | 传给 dsh 子进程的显式 `DSH_HOME`；显式设置 = 专用目录+自动会话清理，未设 = 回退 `WECHATBRIDGE_HOST_HOME/.dsh` 或 `~/.dsh` |
-| `WECHATBRIDGE_HOST_HOME` | _空_ | 宿主主目录覆盖（服务用户部署用）；`~/.grok`、`~/.codex`、`~/.dsh` 的回退基准 |
+| `WECHATBRIDGE_HOST_HOME` | _空_ | 宿主主目录覆盖（服务用户部署用）；`~/.grok`、`~/.codex`、`~/.dsh` 的回退基准，也是 `hermes` 子进程的 `HOME` |
 | `WECHATBRIDGE_DSH_STATE_DIR` | _派生_ | 桥私有 dsh 状态目录（记忆 JSONL 与持久会话 ID；默认 `~/.local/share/wechatbridge/<实例名>/dsh_state`） |
-| `WECHATBRIDGE_BACKEND` | `agy` | 全局默认后端（`agy` / `grok` / `codex` / `dsh` / `pig`，可被 `/backend` 按用户覆盖） |
+| `WECHATBRIDGE_BACKEND` | `agy` | 全局默认后端（`agy` / `grok` / `codex` / `dsh` / `pig` / `hermes`，可被 `/backend` 按用户覆盖） |
 | `WECHATBRIDGE_INSTANCE` | `default` | 实例名；state / 会话 / 二维码路径由它派生 |
 | `WECHATBRIDGE_ALLOWED_SENDERS` | _空_ | 允许使用的微信 ID，逗号分隔；`*` = 全开；空 = 仅 `WECHATBRIDGE_ADMINS` 成员（管理员也为空则拒绝所有人） |
 | `AGY_TIMEOUT` | `600` | CLI 执行超时秒数（agy / grok / codex） |
@@ -263,7 +266,7 @@ launchctl load ~/Library/LaunchAgents/com.wechatbridge.plist
 - **入站媒体：** 大小上限（默认 20 MB）、流式下载、CDN 域名白名单、AES-128-ECB 解密；缺 `aes_key` 会明确报错。
 - **出站产物：** 只从用户允许目录发出，经 `realpath` 校验，不超过 `WECHATBRIDGE_MAX_OUTBOUND_BYTES`。凭据扫描还会拦下含宿主 OAuth token 或 `MAGPIE_API_KEY` 内容的文件。
 - **并发：** 全局槽上限（`WECHATBRIDGE_MAX_CONCURRENT`，默认 4）；排队不占槽，不同用户并行。
-- **隔离：** 每个用户的子进程 `HOME`（Windows 另设 `USERPROFILE`）指到其会话目录；常见密钥类环境变量在拉起子进程前剥掉。
+- **隔离：** 每个用户的子进程 `HOME`（Windows 另设 `USERPROFILE`）指到其会话目录（`hermes` 后端例外：保留宿主 `HOME` 以读取 `~/.hermes`，仅将 `cwd` 锁定到用户会话目录）；常见密钥类环境变量在拉起子进程前剥掉。
 - **清理：** 会话临时文件与对话历史用不同 TTL（`WECHATBRIDGE_SESSION_RETENTION_DAYS`、`WECHATBRIDGE_HISTORY_RETENTION_DAYS`）；偏好和登录态不按此删。运行目录倾向 `0700`，token/二维码倾向 `0600`（Unix；Windows 依赖 NTFS ACL）。
 - **长回复**按字数切块（`WECHATBRIDGE_MESSAGE_CHUNK`，默认 2000 字符）。
 - **dsh 特有：** 私有状态（`dsh_memory.jsonl`、会话 ID）放在子进程会话目录树之外，一级 `../` 摸不到——但两级穿越仍然可达，这是有意接受的。同一信任模型：只给可信用户用。

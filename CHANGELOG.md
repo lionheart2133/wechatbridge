@@ -5,6 +5,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-11-30
+
+### Added
+- 新增第六个可切换 CLI 后端 `hermes`（`wechatbridge/hermes_agent.py`），通过 `hermes chat -q ... --oneshot -Q --in <session_dir> -c <title>` 驱动本机 Hermes Agent CLI，支持 `/backend hermes` 按用户热切换。
+- 按用户持久化会话状态（`<session_dir>/.hermes_session.json`），首轮携带 `--create-if-missing`、续聊轮省略该参数，并在会话丢失（`No session found matching`）时自动兜底重试一次；`/new`、`/clear` 递增代数开启新会话。
+- 支持 `/help`、`/model`（含 `default`/`reset`/`clear`）、`/fast`（切换 `--reasoning low`）、`/new`、`/clear` 斜杠命令；禁用 `/exit`/`/quit`/`/logout`，明确提示不支持 `/add-dir`/`/persona`/`/planning`/`/models`/`/agents`/`/mcp`，其余 `/` 指令透传。
+- 支持本机 `hermes-gateway` 未就绪友好提示、超时进程组终止、100KB 参数上限保护、`@路径` 消毒与成功退出后的会话目录产物回退收集。
+- 新增配置项 `HERMES_BIN_PATH`（默认 `hermes`）与 `HERMES_TIMEOUT`（默认 `600`），并同步更新中英文 README 与环境变量示例。
+
 ## [1.10.0] - 2026-11-19
 
 ### Added

@@ -187,6 +187,9 @@ async def _run_llm(prompt: str, user_id: str) -> tuple[str, list]:
         elif backend == "pig":
             from .pig import run_pig
             return await run_pig(prompt, user_id)
+        elif backend == "hermes":
+            from .hermes_agent import run_hermes
+            return await run_hermes(prompt, user_id)
         else:
             from .agy import run_agy
             return await run_agy(prompt, user_id)
@@ -599,6 +602,9 @@ async def _handle_slash(client: ILinkClient, text: str, user_id: str, context_to
         elif backend == "pig":
             from .pig import handle_pig_slash_command
             return await handle_pig_slash_command(text, user_id)
+        elif backend == "hermes":
+            from .hermes_agent import handle_hermes_slash_command
+            return await handle_hermes_slash_command(text, user_id)
         else:
             from .agy import handle_slash_command
             return await handle_slash_command(text, user_id)
@@ -653,6 +659,11 @@ def _cmd_backend(args: str, user_id: str) -> str:
             from .pig import PIG_MODEL_ID as _PIG_MODEL_ID
         except (ImportError, ModuleNotFoundError) as e:
             return format_error("缺少依赖", str(e))
+    elif name == "hermes":
+        try:
+            from .hermes_agent import reset_session as _hermes_reset_session
+        except (ImportError, ModuleNotFoundError) as e:
+            return format_error("缺少依赖", str(e))
 
     prefs = load_prefs(user_id)
     old, new = switch_backend_prefs(prefs, name)
@@ -673,6 +684,8 @@ def _cmd_backend(args: str, user_id: str) -> str:
             clear_session_id(user_id)
         elif new == "pig":
             _pig_clear_sessions(session_dir)
+        elif new == "hermes":
+            _hermes_reset_session(user_id)
         return (
             f"✅ **助手引擎已切换** ✅\n\n"
             f"`{old}` → `{new}`\n"

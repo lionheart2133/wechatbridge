@@ -108,6 +108,7 @@ _SENSITIVE_ARTIFACT_FILE_NAMES = frozenset({
     "auth.json",
     "antigravity-oauth-token",
     ".codex_thread_id",
+    ".hermes_session.json",
     "dsh_session_id",
     ".dsh_session_id",
     "dsh_memory.json",
@@ -1454,7 +1455,7 @@ upstream_guard = UpstreamGuard()
 # Per-user preference persistence (per-backend model/effort/mode memory)
 # ---------------------------------------------------------------------------
 
-KNOWN_BACKENDS = ("agy", "grok", "codex", "dsh", "pig")
+KNOWN_BACKENDS = ("agy", "grok", "codex", "dsh", "pig", "hermes")
 BACKEND_SCOPED_KEYS = ("model", "effort", "mode")
 
 
