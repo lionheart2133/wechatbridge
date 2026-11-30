@@ -5,6 +5,11 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-11-30
+
+### Fixed
+- 修复 `agy` 后端 `/models` 在微信端因裸换行被折叠导致粘连、以及同条记录重复展示 slug 与显示名的问题：改为标准 Markdown 列表（`- \`<model_id>\``）逐项分行、按 ID 去重、自动省略与 slug 重复的显示名（保留如 `gemini-pro-orchestrator` 的额外区分标签），并标记当前使用模型。
+
 ## [1.12.0] - 2026-11-30
 
 ### Added

@@ -778,24 +778,95 @@ def _cmd_add_dir(args: str, user_id: str) -> str:
     return f"✅ **已添加工作目录** ✅\n\n```\n{resolved}\n```"
 
 
-def _parse_agy_model_ids(output: str) -> list[str]:
-    """Extract canonical model IDs from ``agy models`` output.
+_MODEL_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _parse_agy_model_entries(output: str) -> list[tuple[str, str]]:
+    """Extract deduplicated ``(model_id, display_name)`` pairs from ``agy models`` output.
 
     ``agy models`` outputs ``<model_id>\\t<Display Name>`` per line (e.g.
-    ``gemini-4-argon-high\\tGemini 4 Argon (High)``). Strip the display column
-    and any status/banner lines so only valid model slugs are returned.
+    ``gemini-4-neon-high\\tGemini 4 Neon (High)``). Strips status/banner lines
+    and preserves first-seen order while deduplicating by ``model_id``.
     """
-    models: list[str] = []
-    for raw_line in (output or "").split("\n"):
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in (output or "").splitlines():
         line = raw_line.strip()
         if not line:
             continue
         if line.lower().startswith(("fetching available models", "available models", "error:")):
             continue
-        model_id = line.split("\t", 1)[0].strip()
-        if model_id and " " not in model_id:
-            models.append(model_id)
-    return models
+        parts = line.split("\t", 1)
+        model_id = parts[0].strip()
+        display_name = parts[1].strip() if len(parts) > 1 else ""
+        if model_id and " " not in model_id and model_id not in seen:
+            seen.add(model_id)
+            entries.append((model_id, display_name))
+    return entries
+
+
+def _parse_agy_model_ids(output: str) -> list[str]:
+    """Extract canonical model IDs from ``agy models`` output."""
+    return [model_id for model_id, _ in _parse_agy_model_entries(output)]
+
+
+def _display_name_is_redundant(model_id: str, display_name: str) -> bool:
+    """Return True when *display_name* only repeats tokens already in *model_id*."""
+    if not display_name:
+        return True
+    slug_tokens = set(_MODEL_WORD_RE.findall(model_id.lower()))
+    disp_tokens = _MODEL_WORD_RE.findall(display_name.lower())
+    return bool(disp_tokens) and all(tok in slug_tokens for tok in disp_tokens)
+
+
+def _format_agy_models(raw_output: str, current_model: str = "") -> str:
+    """Format ``agy models`` into a deduplicated Markdown bullet list for WeChat.
+
+    WeChat Markdown folds single newlines in plain paragraphs into spaces, so
+    raw ``slug\\tDisplay Name`` lines glue together and repeat the model name.
+    Rendering each model as a ``- `model_id` `` bullet ensures strict line breaks
+    and drops redundant display names while keeping genuinely extra labels
+    (e.g. ``gemini-pro-orchestrator`` -> ``Orchestrator (Carbon)``).
+    """
+    text = (raw_output or "").strip()
+    if not text:
+        return EMPTY_REPLY
+
+    entries = _parse_agy_model_entries(text)
+    if not entries:
+        fallback_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        bullets = "\n".join(f"- {ln}" for ln in fallback_lines)
+        return f"📋 **可用模型 (agy)** 📋\n\n{bullets}"
+
+    lines = ["📋 **可用模型 (agy)** 📋", ""]
+    for model_id, display_name in entries:
+        item = f"- `{model_id}`"
+        if display_name and not _display_name_is_redundant(model_id, display_name):
+            item += f" — {display_name}"
+        if current_model and model_id == current_model:
+            item += "（当前）"
+        lines.append(item)
+
+    lines.append("")
+    lines.append("用 `/model <名称>` 切换（支持前缀匹配）。")
+    return "\n".join(lines)
+
+
+async def _cmd_models(user_id: str) -> str:
+    """Handle /models: list available agy models formatted cleanly for WeChat."""
+    output = await _run_agy_subcommand(["models"], user_id)
+    if not output or output == EMPTY_REPLY:
+        return EMPTY_REPLY
+    if output.startswith("[error]") or is_bridge_formatted_reply(output):
+        return output
+    prefs = load_prefs(user_id)
+    raw_model = (prefs.get("model") or "").strip()
+    effort = (prefs.get("effort") or "").strip()
+    if raw_model and effort:
+        current = canonical_agy_model(raw_model, effort) or raw_model
+    else:
+        current = raw_model
+    return _format_agy_models(output, current_model=current)
 
 
 async def _cmd_model(args: str, user_id: str) -> str:
@@ -1010,7 +1081,7 @@ async def handle_slash_command(text: str, user_id: str) -> str | None:
         return output
 
     if cmd == "/models":
-        return await _run_agy_subcommand(["models"], user_id)
+        return await _cmd_models(user_id)
 
     if cmd in ("/usage", "/quota"):
         return await _cmd_usage(user_id)
