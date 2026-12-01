@@ -1714,32 +1714,98 @@ def is_dangerous(prompt: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Model/effort parsing
+# Model/effort parsing & shared /reasoning helpers
 # ---------------------------------------------------------------------------
 
+REASONING_RESET_ARGS = frozenset({"default", "reset", "clear", "off", "normal"})
+
+
 def parse_model_effort(model: str) -> tuple[str, str | None]:
-    """Split 'gemini-3.6-flash-high' -> ('gemini-3.6-flash', 'high').
+    """Split 'gemini-4-neon-xhigh' -> ('gemini-4-neon', 'xhigh').
 
     Returns (base_model, embedded_effort) where embedded_effort is None if
-    the model name does not end with -high, -medium, or -low.
+    the model name does not end with a recognized effort suffix.
     """
-    for suffix in ("-high", "-medium", "-low"):
-        if model.endswith(suffix):
+    # Check '-xhigh' before '-high' so '-xhigh' is never split as '...-x' + 'high'.
+    for suffix in ("-xhigh", "-high", "-medium", "-low", "-max"):
+        if model.endswith(suffix) and len(model) > len(suffix):
             base = model[: -len(suffix)]
             effort = suffix[1:]  # strip leading dash
             return base, effort
     return model, None
 
 
+def format_reasoning_levels(levels: tuple[str, ...] | list[str]) -> str:
+    """Format allowed reasoning levels as inline code separated by ' / '."""
+    return " / ".join(f"`{lv}`" for lv in levels)
+
+
+def handle_simple_reasoning(
+    args: str,
+    user_id: str,
+    *,
+    backend: str,
+    allowed_levels: tuple[str, ...],
+    default_label: str = "默认（未指定）",
+    fixed_model: str = "",
+) -> str:
+    """Shared /reasoning handler for backends that pass effort via a CLI flag.
+
+    Supports:
+      - ``/reasoning``                 — show current model, reasoning level & options
+      - ``/reasoning <level>``         — validate against *allowed_levels* and save
+      - ``/reasoning default|reset|…`` — clear stored effort back to backend default
+    """
+    raw = (args or "").strip()
+    arg = raw.lower()
+    levels_str = format_reasoning_levels(allowed_levels)
+
+    if not arg:
+        prefs = load_prefs(user_id)
+        raw_model = (prefs.get("model") or "").strip()
+        model_display = fixed_model if (fixed_model and not raw_model) else format_model_label(raw_model)
+        stored_effort = (prefs.get("effort") or "").strip().lower()
+        if stored_effort:
+            current_label = f"`{stored_effort}`"
+        else:
+            _, embedded = parse_model_effort(raw_model) if raw_model else ("", None)
+            if embedded:
+                current_label = f"`{embedded}`（来自模型名）"
+            else:
+                current_label = default_label
+        return (
+            f"📋 **当前思考强度 ({backend})** 📋\n\n"
+            f"模型: `{model_display}`\n"
+            f"思考强度: {current_label}\n\n"
+            f"可选档位: {levels_str}\n"
+            "用法: `/reasoning <档位>` 切换，`/reasoning default` 恢复默认。"
+        )
+
+    if arg in REASONING_RESET_ARGS:
+        update_active_prefs(user_id, effort="")
+        return f"✅ **思考强度已恢复默认** ✅\n\n当前: {default_label}"
+
+    if arg in allowed_levels:
+        update_active_prefs(user_id, effort=arg)
+        return f"✅ **思考强度已切换** ✅\n\n`{arg}`"
+
+    return (
+        "❌ **不支持的思考强度** ❌\n\n"
+        f"`{raw}`\n\n"
+        f"可选档位（{backend}）: {levels_str}\n"
+        "恢复默认: `/reasoning default`"
+    )
+
+
 # ---------------------------------------------------------------------------
 # agy model canonicalization
 # ---------------------------------------------------------------------------
 
-# agy CLI ground truth (2026-11-11, `agy models` output + live resolver logs):
-#   - Model ids carry effort as a suffix: <family>-<low|medium|high>.
-#   - Families with suffixed ids: gemini-4-carbon, gemini-4-argon,
-#     gemini-3.8-flash, claude-opus-5-5, claude-sonnet-5-5, and gpt-oss-120b
-#     (medium only). No -xhigh/-max ids exist.
+# agy CLI ground truth (2026-12-01, `agy models` output + live resolver logs):
+#   - Model ids carry effort as a suffix: <family>-<low|medium|high|xhigh>.
+#   - Families with suffixed ids:
+#       * gemini-4-neon, gemini-4-hydrogen: low, medium, high, xhigh
+#       * gemini-4-carbon, claude-opus-5-5, claude-sonnet-5-5: low, medium, high
 #   - `--model <family>-<eff>` + `--effort` is a hard error
 #     ("conflicts with --effort"); `--effort` alone is accepted and applied
 #     to the current/default model.
@@ -1748,20 +1814,21 @@ def parse_model_effort(model: str) -> tuple[str, str | None]:
 #     known-family name never fabricates an id.
 # Invariant: NEVER emit a model id agy does not know — only fold effort into
 # a suffix for families that actually ship suffixed ids.
+_AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 _AGY_SUFFIX_FAMILIES = frozenset({
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
     "gemini-4-carbon",
-    "gemini-4-argon",
-    "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
-    "gpt-oss-120b",
 })
-# Suffix levels `agy models` actually lists. gpt-oss-120b ships only -medium.
+# Suffix levels `agy models` actually lists when different from default (low/medium/high).
 _AGY_FAMILY_SUFFIXES: dict[str, frozenset] = {
-    "gpt-oss-120b": frozenset({"medium"}),
+    "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
+    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
 }
 _AGY_DEFAULT_SUFFIXES = frozenset({"low", "medium", "high"})
-_AGY_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+_AGY_SUFFIXES = ("-xhigh", "-low", "-medium", "-high", "-max")
 
 
 def canonical_agy_model(model: str, effort: str | None) -> str:
@@ -1815,7 +1882,7 @@ def canonical_agy_model(model: str, effort: str | None) -> str:
                             )
                         return m
                     ceiling = max(
-                        allowed, key=lambda v: ("low", "medium", "high").index(v)
+                        allowed, key=lambda v: _AGY_EFFORT_ORDER.index(v)
                     )
                     logger.warning(
                         "agy model id %r carries level %r that family %s does "
@@ -1836,7 +1903,7 @@ def canonical_agy_model(model: str, effort: str | None) -> str:
         if not stripped:
             break
     # No recognized level suffix: a known family followed by any other
-    # trailing word (typo'd level, e.g. "gemini-4-argon-ultra") still must
+    # trailing word (typo'd level, e.g. "gemini-4-carbon-ultra") still must
     # not go out verbatim — fall back to the bare family alias.
     for fam in _AGY_SUFFIX_FAMILIES:
         if m.startswith(fam + "-"):
@@ -1848,10 +1915,10 @@ def canonical_agy_model(model: str, effort: str | None) -> str:
             m = fam
             break
     if m in _AGY_SUFFIX_FAMILIES:
-        if e in ("low", "medium", "high", "xhigh", "max"):
+        if e in _AGY_EFFORT_ORDER:
             allowed = _AGY_FAMILY_SUFFIXES.get(m, _AGY_DEFAULT_SUFFIXES)
             if e not in allowed:
-                ceiling = max(allowed, key=lambda v: ("low", "medium", "high").index(v))
+                ceiling = max(allowed, key=lambda v: _AGY_EFFORT_ORDER.index(v))
                 logger.warning(
                     "agy model %s does not ship effort %r; clamping to %r "
                     "(highest available: %s)",
@@ -1862,7 +1929,7 @@ def canonical_agy_model(model: str, effort: str | None) -> str:
         # No effort (or unrecognized value): bare alias is valid; agy
         # resolves its default level server-side.
         return m
-    if e in ("low", "medium", "high", "xhigh", "max"):
+    if e in _AGY_EFFORT_ORDER:
         logger.warning(
             "effort %r ignored for unknown agy model %r: suffix folding only "
             "applies to known families %s; passing the model name verbatim",

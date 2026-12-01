@@ -276,7 +276,7 @@ def _is_instant_slash_command(text: str) -> bool:
     args = parts[1].strip() if len(parts) > 1 else ""
     if cmd in _INSTANT_SLASH_CMDS:
         return True
-    if cmd == "/model" and not args:
+    if cmd in ("/model", "/reasoning") and not args:
         return True
     return False
 

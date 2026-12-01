@@ -1024,10 +1024,10 @@ async def handle_dsh_slash_command(text: str, user_id: str) -> str | None:
     # v1: model / effort / mode / persona are not wired to dsh yet.
     # /agent and /backend are meta-commands handled in main.py.
     if cmd in (
-        "/model", "/models", "/fast", "/planning",
+        "/model", "/models", "/reasoning", "/fast", "/planning",
         "/add-dir", "/agents", "/persona", "/mcp",
     ):
-        return "ℹ️ **该指令当前不支持 dsh 引擎** ℹ️\n\n请用 `/backend` 切换到 agy / grok / codex。"
+        return "ℹ️ **该指令当前不支持 dsh 引擎** ℹ️\n\n请用 `/backend` 切换到 agy / grok / codex / pig / hermes。"
 
     # --- D class: passthrough to dsh (return None so caller runs run_dsh) ---
     return None

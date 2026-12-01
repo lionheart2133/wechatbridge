@@ -54,6 +54,7 @@ from .runner_common import (
     format_model_label,
     format_timeout_error,
     get_session_dir,
+    handle_simple_reasoning,
     is_bridge_formatted_reply,
     is_dangerous,
     is_sensitive_artifact_path,
@@ -74,9 +75,11 @@ _MAX_ARG_BYTES = 100 * 1024
 
 _SESSION_STATE_FILE = ".hermes_session.json"
 
-_VALID_REASONING_LEVELS = frozenset({
+_HERMES_REASONING_LEVELS = (
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-})
+)
+
+_VALID_REASONING_LEVELS = frozenset(_HERMES_REASONING_LEVELS)
 
 _OFF_ARGS = frozenset({
     "off", "0", "false", "no", "normal", "default", "reset", "clear",
@@ -572,6 +575,7 @@ def _cmd_help() -> str:
         "**引擎与模型**",
         f"- `/backend <{backend_choices}>` — 切换助手引擎",
         "- `/model` — 查看当前模型；`/model <名称>` 指定模型；`/model default` 恢复默认",
+        "- `/reasoning [档位|default]` — 查看/调整模型思考强度",
         "",
         "**对话控制**",
         "- `/new` 或 `/clear` — 重置对话（开启全新会话）",
@@ -654,6 +658,14 @@ async def handle_hermes_slash_command(text: str, user_id: str) -> str | None:
 
     if cmd == "/model":
         return _cmd_model(args, user_id)
+
+    if cmd == "/reasoning":
+        return handle_simple_reasoning(
+            args,
+            user_id,
+            backend="hermes",
+            allowed_levels=_HERMES_REASONING_LEVELS,
+        )
 
     if cmd == "/fast":
         return _cmd_fast(user_id, args)

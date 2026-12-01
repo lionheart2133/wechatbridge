@@ -18,11 +18,17 @@ from urllib.parse import unquote
 from .config import config
 from .runner_common import (
     MAX_ADD_DIRS,
+    REASONING_RESET_ARGS,
+    _AGY_DEFAULT_SUFFIXES,
+    _AGY_EFFORT_ORDER,
+    _AGY_FAMILY_SUFFIXES,
+    _AGY_SUFFIX_FAMILIES,
     _sanitize_prompt_at_paths,
     sanitize_user_id, get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, is_sensitive_artifact_path, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs, canonical_agy_model,
-    format_error, format_cli_error, format_timeout_error, format_model_label, _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
+    format_error, format_cli_error, format_timeout_error, format_model_label, format_reasoning_levels,
+    _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
     ANSI_RE, HTML_TAG_RE, validate_add_dir, path_is_under,
     _snapshot_regular_files, collect_session_fallback_artifacts, merge_artifact_groups,
     _is_cli_binary_missing, _parse_bare_file_uri, _strip_file_links,
@@ -587,7 +593,8 @@ def _cmd_help() -> str:
         "**模型控制**",
         "- `/model <名称>` — 切换模型（用 `/models` 查看可用列表）",
         "- `/models` — 查看可用模型列表",
-        "- `/backend <agy|grok|codex|dsh|pig>` — 切换助手引擎",
+        "- `/reasoning [档位|default]` — 查看/调整模型思考强度",
+        "- `/backend <agy|grok|codex|dsh|pig|hermes>` — 切换助手引擎",
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — 重置对话（开始新会话）",
@@ -917,6 +924,125 @@ async def _cmd_model(args: str, user_id: str) -> str:
     return f"❌ **模型不存在** ❌\n\n`{name}`"
 
 
+_AGY_EFFORT_LEVELS = _AGY_EFFORT_ORDER
+
+
+def _agy_family_allowed_levels(family: str) -> tuple[str, ...] | None:
+    """Return ordered known effort levels for a verified agy suffix family, else None."""
+    if family not in _AGY_SUFFIX_FAMILIES:
+        return None
+    allowed = _AGY_FAMILY_SUFFIXES.get(family, _AGY_DEFAULT_SUFFIXES)
+    return tuple(lv for lv in _AGY_EFFORT_LEVELS if lv in allowed)
+
+
+async def _cmd_reasoning(args: str, user_id: str) -> str:
+    """Handle /reasoning [level|default] for agy backend.
+
+    - No args: display current model, effective reasoning level, and available levels.
+    - Reset args (default/reset/clear/off/normal): clear effort, and strip any
+      effort suffix from the stored model back to its bare family alias.
+    - Explicit level:
+        * No model set -> store ``effort`` (forwarded via ``--effort``).
+        * Model set -> validate ``<family>-<level>`` against live ``agy models``
+          (falling back to the verified family table if ``agy models`` fails),
+          then switch ``model`` to ``<family>-<level>`` and clear ``effort`` so
+          the model suffix and effort never conflict.
+    """
+    raw = (args or "").strip()
+    arg = raw.lower()
+    prefs = load_prefs(user_id)
+    raw_model = (prefs.get("model") or "").strip()
+    raw_effort = (prefs.get("effort") or "").strip().lower()
+
+    if not arg:
+        if raw_model:
+            effective_model = canonical_agy_model(raw_model, raw_effort) or raw_model
+            base, embedded = parse_model_effort(effective_model)
+            model_display = effective_model
+            if embedded:
+                current_label = f"`{embedded}`（来自模型 `{effective_model}`）"
+            elif raw_effort:
+                current_label = f"`{raw_effort}`"
+            else:
+                current_label = "默认（由模型决定）"
+            levels = _agy_family_allowed_levels(base) or _AGY_EFFORT_LEVELS
+        else:
+            model_display = format_model_label("")
+            current_label = f"`{raw_effort}`" if raw_effort else "默认（未指定）"
+            levels = _AGY_EFFORT_LEVELS
+        return (
+            "📋 **当前思考强度 (agy)** 📋\n\n"
+            f"模型: `{model_display}`\n"
+            f"思考强度: {current_label}\n\n"
+            f"可选档位: {format_reasoning_levels(levels)}\n"
+            "用法: `/reasoning <档位>` 切换，`/reasoning default` 恢复默认。"
+        )
+
+    if arg in REASONING_RESET_ARGS:
+        if raw_model:
+            base, embedded = parse_model_effort(raw_model)
+            if embedded:
+                update_active_prefs(user_id, model=base, effort="")
+                return (
+                    "✅ **思考强度已恢复默认** ✅\n\n"
+                    f"模型已切换为 `{base}`（使用默认思考强度）。"
+                )
+        update_active_prefs(user_id, effort="")
+        return "✅ **思考强度已恢复默认** ✅"
+
+    if arg not in _AGY_EFFORT_LEVELS:
+        return (
+            "❌ **不支持的思考强度** ❌\n\n"
+            f"`{raw}`\n\n"
+            f"可选档位（agy）: {format_reasoning_levels(_AGY_EFFORT_LEVELS)}\n"
+            "恢复默认: `/reasoning default`"
+        )
+
+    if not raw_model:
+        update_active_prefs(user_id, effort=arg)
+        return f"✅ **思考强度已切换** ✅\n\n`{arg}`（作用于默认模型）"
+
+    base, _ = parse_model_effort(raw_model)
+    target = f"{base}-{arg}"
+
+    output = await _run_agy_subcommand(["models"], user_id)
+    live_models: list[str] = []
+    if output and not output.startswith("[error]") and not is_bridge_formatted_reply(output):
+        live_models = _parse_agy_model_ids(output)
+
+    if live_models:
+        if target in live_models:
+            update_active_prefs(user_id, model=target, effort="")
+            return f"✅ **思考强度已切换** ✅\n\n`{arg}` → 模型已切换为 `{target}`"
+        family_levels = tuple(
+            lv for lv in _AGY_EFFORT_LEVELS if f"{base}-{lv}" in live_models
+        )
+        if family_levels:
+            return (
+                "❌ **当前模型不支持该思考强度** ❌\n\n"
+                f"模型 `{base}` 仅支持: {format_reasoning_levels(family_levels)}"
+            )
+        return (
+            "❌ **当前模型不支持调整思考强度** ❌\n\n"
+            f"`{raw_model}` 没有可选的思考强度档位。"
+        )
+
+    # Fallback to verified local family table if live `agy models` call failed
+    known_levels = _agy_family_allowed_levels(base)
+    if known_levels:
+        if arg in known_levels:
+            update_active_prefs(user_id, model=target, effort="")
+            return f"✅ **思考强度已切换** ✅\n\n`{arg}` → 模型已切换为 `{target}`"
+        return (
+            "❌ **当前模型不支持该思考强度** ❌\n\n"
+            f"模型 `{base}` 仅支持: {format_reasoning_levels(known_levels)}"
+        )
+    return (
+        "❌ **无法校验当前模型支持的思考强度** ❌\n\n"
+        "获取模型列表失败，请稍后重试。"
+    )
+
+
 _USAGE_WINDOW_LABELS = {
     "five hour limit remaining": "5小时剩余",
     "weekly limit remaining": "每周剩余",
@@ -1069,6 +1195,9 @@ async def handle_slash_command(text: str, user_id: str) -> str | None:
 
     if cmd == "/model":
         return await _cmd_model(args, user_id)
+
+    if cmd == "/reasoning":
+        return await _cmd_reasoning(args, user_id)
 
     if cmd == "/add-dir":
         return _cmd_add_dir(args, user_id)

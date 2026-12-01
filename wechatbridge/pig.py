@@ -48,6 +48,7 @@ from .runner_common import (
     format_error,
     format_cli_error,
     format_timeout_error,
+    handle_simple_reasoning,
     EMPTY_REPLY,
     validate_add_dir,
     _snapshot_regular_files,
@@ -1406,7 +1407,8 @@ def _cmd_pig_help() -> str:
         "**模型控制**",
         f"- `/models` — 查看可用模型（仅 `{PIG_MODEL_ID}`）",
         f"- `/model {PIG_MODEL_ID}[:low|medium|high]` — 调整思考档位",
-        "- `/backend <agy|grok|codex|dsh|pig>` — 切换助手引擎",
+        "- `/reasoning [low|medium|high|default]` — 查看/调整思考档位",
+        "- `/backend <agy|grok|codex|dsh|pig|hermes>` — 切换助手引擎",
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — 重置对话（开始新会话）",
@@ -1497,6 +1499,16 @@ async def handle_pig_slash_command(text: str, user_id: str) -> str | None:
 
     if cmd == "/model":
         return _cmd_pig_model(args, user_id)
+
+    if cmd == "/reasoning":
+        return handle_simple_reasoning(
+            args,
+            user_id,
+            backend="pig",
+            allowed_levels=PIG_ALLOWED_THINKING,
+            default_label=f"`{PIG_DEFAULT_THINKING}`（默认）",
+            fixed_model=PIG_MODEL_ID,
+        )
 
     if cmd == "/models":
         return _cmd_pig_models(user_id)

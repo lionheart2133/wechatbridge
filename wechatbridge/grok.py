@@ -20,7 +20,7 @@ from .runner_common import (
     sanitize_user_id, get_session_dir, ensure_session_dir, is_first_message, mark_initialized, clear_initialized,
     clean_output, load_prefs, save_prefs, is_dangerous, parse_model_effort,
     sanitize_env, terminate_process, update_active_prefs,
-    format_error, format_cli_error, format_timeout_error, format_model_label, is_bridge_formatted_reply, EMPTY_REPLY, validate_add_dir,
+    format_error, format_cli_error, format_timeout_error, format_model_label, handle_simple_reasoning, is_bridge_formatted_reply, EMPTY_REPLY, validate_add_dir,
     path_is_under, MAX_ADD_DIRS, is_sensitive_artifact_path, _sanitize_prompt_at_paths,
     _is_cli_binary_missing,
 )
@@ -998,7 +998,8 @@ def _cmd_help() -> str:
         "**模型控制**",
         "- `/model <名称>` — 切换模型（用 `/models` 查看可用列表）",
         "- `/models` — 查看可用模型列表",
-        "- `/backend <agy|grok|codex|dsh|pig>` — 切换助手引擎",
+        "- `/reasoning [档位|default]` — 查看/调整模型思考强度",
+        "- `/backend <agy|grok|codex|dsh|pig|hermes>` — 切换助手引擎",
         "",
         "**对话控制**",
         "- `/clear` 或 `/new` — 重置对话（开始新会话）",
@@ -1086,6 +1087,14 @@ async def handle_grok_slash_command(text: str, user_id: str) -> str | None:
 
     if cmd == "/model":
         return await _cmd_model(args, user_id)
+
+    if cmd == "/reasoning":
+        return handle_simple_reasoning(
+            args,
+            user_id,
+            backend="grok",
+            allowed_levels=("low", "medium", "high"),
+        )
 
     if cmd == "/add-dir":
         path = args.strip()
