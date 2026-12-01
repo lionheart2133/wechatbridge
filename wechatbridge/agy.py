@@ -228,6 +228,41 @@ def ensure_user_gemini(user_id: str) -> str:
     return session_dir
 
 
+def _agy_default_model() -> str:
+    """Return the configured bridge-wide default agy model (or '' if unset)."""
+    return (getattr(config, "agy_default_model", "") or "").strip()
+
+
+def _resolve_agy_model_and_effort(prefs: dict) -> tuple[str, str]:
+    """Resolve effective ``(--model, --effort)`` pair for agy from user prefs.
+
+    Rules:
+      - If user explicitly set ``prefs["model"]``: fold ``effort`` via
+        ``canonical_agy_model`` (never emitting both ``--model`` and ``--effort``).
+      - If ``prefs["model"]`` is empty and ``config.agy_default_model`` is set:
+          * With an explicit ``prefs["effort"]`` (e.g. ``/fast``), apply that
+            effort to the default model's base family so user effort is never
+            swallowed by the default model's suffix.
+          * Otherwise, canonicalize ``agy_default_model`` as-is (e.g.
+            ``gemini-4-neon-high``).
+      - If both are empty: return ``("", effort)`` so bare ``--effort`` is
+        forwarded to agy CLI's built-in default model.
+    """
+    raw_model = (prefs.get("model") or "").strip()
+    raw_effort = (prefs.get("effort") or "").strip().lower()
+    if raw_model:
+        return canonical_agy_model(raw_model, raw_effort), ""
+
+    default_model = _agy_default_model()
+    if default_model:
+        if raw_effort in _AGY_EFFORT_ORDER:
+            default_base, _ = parse_model_effort(default_model)
+            return canonical_agy_model(default_base, raw_effort), ""
+        return canonical_agy_model(default_model, ""), ""
+
+    return "", raw_effort
+
+
 # ---------------------------------------------------------------------------
 # agy CLI execution
 # ---------------------------------------------------------------------------
@@ -278,17 +313,16 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
     #       由 agy 作用于其会话默认模型——这是 effort-only 唯一的可达路径。
     cmd = [config.agy_binary_path, "--dangerously-skip-permissions"]
     prefs = load_prefs(user_id)
-    model = canonical_agy_model(prefs.get("model"), prefs.get("effort"))
+    model, bare_effort = _resolve_agy_model_and_effort(prefs)
     if model:
         cmd += ["--model", model]
-    elif prefs.get("effort"):
-        e = prefs["effort"].strip().lower()
-        if e in ("low", "medium", "high", "xhigh", "max"):
-            cmd += ["--effort", e]
+    elif bare_effort:
+        if bare_effort in _AGY_EFFORT_ORDER:
+            cmd += ["--effort", bare_effort]
         else:
             logger.warning(
                 "Ignoring unrecognized agy effort %r for user %s (no model set)",
-                prefs["effort"], user_id,
+                prefs.get("effort"), user_id,
             )
     if prefs.get("mode"):
         cmd += ["--mode", prefs["mode"]]
@@ -867,13 +901,11 @@ async def _cmd_models(user_id: str) -> str:
     if output.startswith("[error]") or is_bridge_formatted_reply(output):
         return output
     prefs = load_prefs(user_id)
-    raw_model = (prefs.get("model") or "").strip()
-    effort = (prefs.get("effort") or "").strip()
-    if raw_model and effort:
-        current = canonical_agy_model(raw_model, effort) or raw_model
-    else:
-        current = raw_model
+    current, _ = _resolve_agy_model_and_effort(prefs)
     return _format_agy_models(output, current_model=current)
+
+
+_AGY_MODEL_RESET_ARGS = frozenset({"default", "reset", "clear"})
 
 
 async def _cmd_model(args: str, user_id: str) -> str:
@@ -886,11 +918,28 @@ async def _cmd_model(args: str, user_id: str) -> str:
     name = args.strip()
     if not name:
         prefs = load_prefs(user_id)
+        raw_model = (prefs.get("model") or "").strip()
+        if raw_model:
+            display = f"`{raw_model}`"
+        else:
+            default_model = _agy_default_model()
+            if default_model:
+                effective, _ = _resolve_agy_model_and_effort(prefs)
+                display = f"`{effective or default_model}`（全局默认）"
+            else:
+                display = f"`{format_model_label('')}`"
         return (
             "📋 **当前模型** 📋\n\n"
-            f"`{format_model_label(prefs.get('model', ''))}`\n\n"
-            "用 `/models` 查看可用模型，`/model <名称>` 切换。"
+            f"{display}\n\n"
+            "用 `/models` 查看可用模型，`/model <名称>` 切换，`/model default` 恢复默认。"
         )
+
+    if name.lower() in _AGY_MODEL_RESET_ARGS:
+        update_active_prefs(user_id, model="", effort="")
+        default_model = _agy_default_model()
+        if default_model:
+            return f"✅ **模型已恢复默认** ✅\n\n`{default_model}`"
+        return "✅ **模型已恢复默认** ✅"
 
     output = await _run_agy_subcommand(["models"], user_id)
     # 认 ❌/🔔 格式化错误气泡与限流通知，勿把中文错误当模型列表 parse
@@ -953,26 +1002,35 @@ async def _cmd_reasoning(args: str, user_id: str) -> str:
     prefs = load_prefs(user_id)
     raw_model = (prefs.get("model") or "").strip()
     raw_effort = (prefs.get("effort") or "").strip().lower()
+    default_model = _agy_default_model()
 
     if not arg:
-        if raw_model:
-            effective_model = canonical_agy_model(raw_model, raw_effort) or raw_model
+        effective_model, bare_effort = _resolve_agy_model_and_effort(prefs)
+        if effective_model:
             base, embedded = parse_model_effort(effective_model)
-            model_display = effective_model
+            is_global_default = (not raw_model) and (not raw_effort)
+            model_display = (
+                f"`{effective_model}`（全局默认）"
+                if is_global_default
+                else f"`{effective_model}`"
+            )
             if embedded:
-                current_label = f"`{embedded}`（来自模型 `{effective_model}`）"
+                if is_global_default:
+                    current_label = f"`{embedded}`（全局默认）"
+                else:
+                    current_label = f"`{embedded}`（来自模型 `{effective_model}`）"
             elif raw_effort:
                 current_label = f"`{raw_effort}`"
             else:
                 current_label = "默认（由模型决定）"
             levels = _agy_family_allowed_levels(base) or _AGY_EFFORT_LEVELS
         else:
-            model_display = format_model_label("")
-            current_label = f"`{raw_effort}`" if raw_effort else "默认（未指定）"
+            model_display = f"`{format_model_label('')}`"
+            current_label = f"`{bare_effort}`" if bare_effort else "默认（未指定）"
             levels = _AGY_EFFORT_LEVELS
         return (
             "📋 **当前思考强度 (agy)** 📋\n\n"
-            f"模型: `{model_display}`\n"
+            f"模型: {model_display}\n"
             f"思考强度: {current_label}\n\n"
             f"可选档位: {format_reasoning_levels(levels)}\n"
             "用法: `/reasoning <档位>` 切换，`/reasoning default` 恢复默认。"
@@ -981,6 +1039,13 @@ async def _cmd_reasoning(args: str, user_id: str) -> str:
     if arg in REASONING_RESET_ARGS:
         if raw_model:
             base, embedded = parse_model_effort(raw_model)
+            default_base, _ = parse_model_effort(default_model) if default_model else ("", None)
+            if default_model and base == default_base:
+                update_active_prefs(user_id, model="", effort="")
+                return (
+                    "✅ **思考强度已恢复默认** ✅\n\n"
+                    f"已恢复全局默认 `{default_model}`。"
+                )
             if embedded:
                 update_active_prefs(user_id, model=base, effort="")
                 return (
@@ -988,6 +1053,11 @@ async def _cmd_reasoning(args: str, user_id: str) -> str:
                     f"模型已切换为 `{base}`（使用默认思考强度）。"
                 )
         update_active_prefs(user_id, effort="")
+        if default_model:
+            return (
+                "✅ **思考强度已恢复默认** ✅\n\n"
+                f"当前全局默认: `{default_model}`"
+            )
         return "✅ **思考强度已恢复默认** ✅"
 
     if arg not in _AGY_EFFORT_LEVELS:
@@ -998,11 +1068,12 @@ async def _cmd_reasoning(args: str, user_id: str) -> str:
             "恢复默认: `/reasoning default`"
         )
 
-    if not raw_model:
+    target_source_model = raw_model or default_model
+    if not target_source_model:
         update_active_prefs(user_id, effort=arg)
         return f"✅ **思考强度已切换** ✅\n\n`{arg}`（作用于默认模型）"
 
-    base, _ = parse_model_effort(raw_model)
+    base, _ = parse_model_effort(target_source_model)
     target = f"{base}-{arg}"
 
     output = await _run_agy_subcommand(["models"], user_id)
@@ -1024,7 +1095,7 @@ async def _cmd_reasoning(args: str, user_id: str) -> str:
             )
         return (
             "❌ **当前模型不支持调整思考强度** ❌\n\n"
-            f"`{raw_model}` 没有可选的思考强度档位。"
+            f"`{target_source_model}` 没有可选的思考强度档位。"
         )
 
     # Fallback to verified local family table if live `agy models` call failed

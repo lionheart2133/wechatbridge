@@ -210,6 +210,11 @@ class AppConfig:
     # agy CLI binary path
     agy_binary_path: str = os.getenv("AGY_BIN_PATH", "agy")  # default assumes in PATH
 
+    # Global default agy model when a user has not explicitly chosen one via /model.
+    # Supports suffixed id (e.g. "gemini-4-neon-high") or bare family ("gemini-4-neon").
+    # Set WECHATBRIDGE_AGY_DEFAULT_MODEL="" to defer to agy CLI's built-in default.
+    agy_default_model: str = os.getenv("WECHATBRIDGE_AGY_DEFAULT_MODEL", "gemini-4-neon-high").strip()
+
     # grok CLI binary path
     grok_binary_path: str = os.getenv("GROK_BIN_PATH", "grok")  # default assumes in PATH
 

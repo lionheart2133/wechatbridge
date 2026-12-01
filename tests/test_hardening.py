@@ -3647,21 +3647,57 @@ class TestAgyModelFlag(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("--model", argv)
                 self.assertEqual(argv[argv.index("--model") + 1], expected_model)
 
+    async def test_global_default_model_and_fast_override(self):
+        """With agy_default_model='gemini-4-neon-high', empty prefs emit that
+        default model, and effort-only (/fast) applies to the default family
+        rather than being swallowed by the default suffix."""
+        from wechatbridge.config import config
+
+        with mock.patch.object(config, "agy_default_model", "gemini-4-neon-high"):
+            argv_default = await self._argv_for(
+                {"backend": "agy", "model": "", "effort": "", "mode": ""},
+                "u-agy-global-default",
+            )
+            self.assertNotIn("--effort", argv_default)
+            self.assertIn("--model", argv_default)
+            self.assertEqual(
+                argv_default[argv_default.index("--model") + 1],
+                "gemini-4-neon-high",
+            )
+
+            argv_fast = await self._argv_for(
+                {"backend": "agy", "model": "", "effort": "low", "mode": ""},
+                "u-agy-global-fast",
+            )
+            self.assertNotIn("--effort", argv_fast)
+            self.assertIn("--model", argv_fast)
+            self.assertEqual(
+                argv_fast[argv_fast.index("--model") + 1],
+                "gemini-4-neon-low",
+            )
+
     async def test_effort_only_passes_effort_flag(self):
-        """/fast without a model must still reach agy as bare --effort."""
-        argv = await self._argv_for(
-            {"backend": "agy", "model": "", "effort": "low", "mode": ""},
-            "u-agy-effortonly",
-        )
+        """/fast without a model (and with no bridge default model) must still
+        reach agy as bare --effort."""
+        from wechatbridge.config import config
+
+        with mock.patch.object(config, "agy_default_model", ""):
+            argv = await self._argv_for(
+                {"backend": "agy", "model": "", "effort": "low", "mode": ""},
+                "u-agy-effortonly",
+            )
         self.assertNotIn("--model", argv)
         self.assertIn("--effort", argv)
         self.assertEqual(argv[argv.index("--effort") + 1], "low")
 
     async def test_no_model_bogus_effort_no_flags(self):
-        argv = await self._argv_for(
-            {"backend": "agy", "model": "", "effort": "bogus", "mode": ""},
-            "u-agy-nomodel",
-        )
+        from wechatbridge.config import config
+
+        with mock.patch.object(config, "agy_default_model", ""):
+            argv = await self._argv_for(
+                {"backend": "agy", "model": "", "effort": "bogus", "mode": ""},
+                "u-agy-nomodel",
+            )
         self.assertNotIn("--effort", argv)
         self.assertNotIn("--model", argv)
 

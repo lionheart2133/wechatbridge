@@ -75,39 +75,79 @@ class TestReasoningSlashCommand(unittest.IsolatedAsyncioTestCase):
 
     # --- agy backend ---
 
+    async def test_agy_global_default_model_reasoning_and_reset(self):
+        """Code-level global default (gemini-4-neon-high) works seamlessly with
+        /reasoning, /model, and /models out of the box."""
+        uid = "u_agy_global_default"
+
+        with patch.object(config, "agy_default_model", "gemini-4-neon-high"):
+            # Bare /reasoning reflects global default model & effort
+            r_show = await agy_mod.handle_slash_command("/reasoning", uid)
+            self.assertIn("`gemini-4-neon-high`（全局默认）", r_show)
+            self.assertIn("`high`（全局默认）", r_show)
+            self.assertIn("`low` / `medium` / `high` / `xhigh`", r_show)
+
+            # Bare /model also shows global default
+            r_model = await agy_mod.handle_slash_command("/model", uid)
+            self.assertIn("`gemini-4-neon-high`（全局默认）", r_model)
+
+            # /reasoning xhigh upgrades global default family to gemini-4-neon-xhigh
+            with patch(
+                "wechatbridge.agy._run_agy_subcommand",
+                new=AsyncMock(return_value=SAMPLE_LIVE_AGY_MODELS),
+            ):
+                r_xhigh = await agy_mod.handle_slash_command("/reasoning xhigh", uid)
+            self.assertIn("gemini-4-neon-xhigh", r_xhigh)
+            self.assertEqual(load_prefs(uid)["model"], "gemini-4-neon-xhigh")
+            self.assertEqual(load_prefs(uid)["effort"], "")
+
+            # /reasoning default returns to global default (clears per-user override)
+            r_reset = await agy_mod.handle_slash_command("/reasoning default", uid)
+            self.assertIn("已恢复全局默认 `gemini-4-neon-high`", r_reset)
+            self.assertEqual(load_prefs(uid)["model"], "")
+            self.assertEqual(load_prefs(uid)["effort"], "")
+
+            # /model default restores global default from another family
+            save_prefs(uid, {"backend": "agy", "model": "claude-opus-5-5-low", "effort": ""})
+            r_mreset = await agy_mod.handle_slash_command("/model default", uid)
+            self.assertIn("模型已恢复默认", r_mreset)
+            self.assertIn("gemini-4-neon-high", r_mreset)
+            self.assertEqual(load_prefs(uid)["model"], "")
+
     async def test_agy_no_model_show_set_reset_and_invalid(self):
         uid = "u_agy_nomodel"
 
-        # Show default
-        r_show = await agy_mod.handle_slash_command("/reasoning", uid)
-        self.assertIn("当前思考强度 (agy)", r_show)
-        self.assertIn("默认（未指定）", r_show)
-        self.assertIn("`xhigh`", r_show)
+        with patch.object(config, "agy_default_model", ""):
+            # Show default
+            r_show = await agy_mod.handle_slash_command("/reasoning", uid)
+            self.assertIn("当前思考强度 (agy)", r_show)
+            self.assertIn("默认（未指定）", r_show)
+            self.assertIn("`xhigh`", r_show)
 
-        # Set valid effort without calling `agy models`
-        with patch("wechatbridge.agy._run_agy_subcommand", new=AsyncMock()) as mock_sub:
-            r_set = await agy_mod.handle_slash_command("/reasoning XHIGH", uid)
-        mock_sub.assert_not_awaited()
-        self.assertIn("思考强度已切换", r_set)
-        self.assertIn("`xhigh`", r_set)
-        self.assertEqual(load_prefs(uid)["effort"], "xhigh")
+            # Set valid effort without calling `agy models`
+            with patch("wechatbridge.agy._run_agy_subcommand", new=AsyncMock()) as mock_sub:
+                r_set = await agy_mod.handle_slash_command("/reasoning XHIGH", uid)
+            mock_sub.assert_not_awaited()
+            self.assertIn("思考强度已切换", r_set)
+            self.assertIn("`xhigh`", r_set)
+            self.assertEqual(load_prefs(uid)["effort"], "xhigh")
 
-        # Show reflects stored effort
-        r_show2 = await agy_mod.handle_slash_command("/reasoning", uid)
-        self.assertIn("`xhigh`", r_show2)
+            # Show reflects stored effort
+            r_show2 = await agy_mod.handle_slash_command("/reasoning", uid)
+            self.assertIn("`xhigh`", r_show2)
 
-        # Invalid value rejected without mutating prefs
-        r_bad = await agy_mod.handle_slash_command("/reasoning turbo", uid)
-        self.assertIn("不支持的思考强度", r_bad)
-        self.assertEqual(load_prefs(uid)["effort"], "xhigh")
+            # Invalid value rejected without mutating prefs
+            r_bad = await agy_mod.handle_slash_command("/reasoning turbo", uid)
+            self.assertIn("不支持的思考强度", r_bad)
+            self.assertEqual(load_prefs(uid)["effort"], "xhigh")
 
-        # Reset back to default
-        r_reset = await agy_mod.handle_slash_command("/reasoning default", uid)
-        self.assertIn("已恢复默认", r_reset)
-        self.assertEqual(load_prefs(uid)["effort"], "")
+            # Reset back to default
+            r_reset = await agy_mod.handle_slash_command("/reasoning default", uid)
+            self.assertIn("已恢复默认", r_reset)
+            self.assertEqual(load_prefs(uid)["effort"], "")
 
-        # /effort is intentionally NOT supported as an alias
-        self.assertIsNone(await agy_mod.handle_slash_command("/effort low", uid))
+            # /effort is intentionally NOT supported as an alias
+            self.assertIsNone(await agy_mod.handle_slash_command("/effort low", uid))
 
     async def test_agy_with_suffixed_model_switches_model_id_and_validates(self):
         uid = "u_agy_model"
@@ -132,8 +172,9 @@ class TestReasoningSlashCommand(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prefs["model"], "gemini-4-neon-xhigh")
         self.assertEqual(prefs["effort"], "")
 
-        # Reset strips suffix back to bare family alias
-        r_reset = await agy_mod.handle_slash_command("/reasoning reset", uid)
+        # Reset strips suffix back to bare family alias (or global default for default family)
+        with patch.object(config, "agy_default_model", ""):
+            r_reset = await agy_mod.handle_slash_command("/reasoning reset", uid)
         self.assertIn("已恢复默认", r_reset)
         self.assertIn("`gemini-4-neon`", r_reset)
         prefs = load_prefs(uid)
@@ -302,17 +343,18 @@ class TestReasoningSlashCommand(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/reasoning", hermes_mod._cmd_help())
 
         uid = "u_backend_mem"
-        # Set agy effort=high, switch to codex, set codex effort=xhigh, switch back to agy
-        await _handle_slash(None, "/reasoning high", uid, "ctx")
-        self.assertEqual(load_prefs(uid)["effort"], "high")
+        # Set agy effort/model, switch to codex, set codex effort=xhigh, switch back to agy
+        with patch.object(config, "agy_default_model", ""):
+            await _handle_slash(None, "/reasoning high", uid, "ctx")
+            self.assertEqual(load_prefs(uid)["effort"], "high")
 
-        await _handle_slash(None, "/backend codex", uid, "ctx")
-        self.assertEqual(load_prefs(uid)["effort"], "")
-        await _handle_slash(None, "/reasoning xhigh", uid, "ctx")
-        self.assertEqual(load_prefs(uid)["effort"], "xhigh")
+            await _handle_slash(None, "/backend codex", uid, "ctx")
+            self.assertEqual(load_prefs(uid)["effort"], "")
+            await _handle_slash(None, "/reasoning xhigh", uid, "ctx")
+            self.assertEqual(load_prefs(uid)["effort"], "xhigh")
 
-        await _handle_slash(None, "/backend agy", uid, "ctx")
-        self.assertEqual(load_prefs(uid)["effort"], "high")
+            await _handle_slash(None, "/backend agy", uid, "ctx")
+            self.assertEqual(load_prefs(uid)["effort"], "high")
 
 
 if __name__ == "__main__":

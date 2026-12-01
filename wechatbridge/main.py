@@ -769,6 +769,10 @@ def _cmd_backend(args: str, user_id: str) -> str:
                 model_label = _PIG_MODEL_ID_2
             except (ImportError, ModuleNotFoundError):
                 pass
+        elif current == "agy" and not prefs.get("model"):
+            agy_default = (getattr(config, "agy_default_model", "") or "").strip()
+            if agy_default:
+                model_label = f"{agy_default}（默认）"
         backend_list = " / ".join(f"`{b}`" for b in KNOWN_BACKENDS)
         return (
             f"📋 **当前助手引擎** 📋\n\n`{current}`\n"
@@ -811,6 +815,10 @@ def _cmd_backend(args: str, user_id: str) -> str:
     if new == "pig" and not prefs.get("model"):
         # pig 是单模型后端：空 model 槽展示真实固定模型而非「默认（未指定）」
         model_label = _PIG_MODEL_ID
+    elif new == "agy" and not prefs.get("model"):
+        agy_default = (getattr(config, "agy_default_model", "") or "").strip()
+        if agy_default:
+            model_label = f"{agy_default}（默认）"
     # Reset session so new backend starts fresh (only when actually changed)
     if old != new:
         session_dir = get_session_dir(user_id)
