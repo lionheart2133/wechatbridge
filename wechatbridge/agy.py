@@ -31,6 +31,7 @@ from .runner_common import (
     _classify_cli_error, is_bridge_formatted_reply, EMPTY_REPLY,
     ANSI_RE, HTML_TAG_RE, validate_add_dir, path_is_under,
     _snapshot_regular_files, collect_session_fallback_artifacts, merge_artifact_groups,
+    filter_turn_extracted_artifacts,
     _is_cli_binary_missing, _parse_bare_file_uri, _strip_file_links,
     _BARE_FILE_URI_RE,
     ARTIFACT_FALLBACK_EXTENSIONS,
@@ -395,6 +396,14 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
             )
             if not is_sensitive_artifact_path(p, session_dir)
         ]
+        artifacts = filter_turn_extracted_artifacts(
+            artifacts,
+            session_dir=session_dir,
+            snapshot_before=snapshot_before,
+            t0=t0,
+            prompt=safe_prompt,
+            extra_roots=valid_add_dirs,
+        )
 
         # Clean display text
         display = clean_output(stdout_text) or EMPTY_REPLY
@@ -462,6 +471,14 @@ async def run_agy(prompt: str, user_id: str, timeout: int = None) -> tuple[str, 
                             )
                             if not is_sensitive_artifact_path(p, session_dir)
                         ]
+                        r_artifacts = filter_turn_extracted_artifacts(
+                            r_artifacts,
+                            session_dir=session_dir,
+                            snapshot_before=snapshot_before,
+                            t0=t0,
+                            prompt=safe_prompt,
+                            extra_roots=valid_add_dirs,
+                        )
                         # 重试进程成功回话：也补扫 session_dir 本轮新增产物。
                         r_extra = collect_session_fallback_artifacts(
                             session_dir, snapshot_before, t0,

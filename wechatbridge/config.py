@@ -361,8 +361,9 @@ class AppConfig:
         if s.strip()
     ]
 
-    # CDN upload timeout (seconds)
+    # CDN upload timeout (seconds) and retry attempts
     cdn_upload_timeout: int = _env_int("CDN_UPLOAD_TIMEOUT", 120)
+    cdn_upload_retries: int = _env_int("CDN_UPLOAD_RETRIES", 3)
 
     # Access control: comma-separated wxid list.
     # Non-empty = only listed users; single "*" = explicit allow-all.

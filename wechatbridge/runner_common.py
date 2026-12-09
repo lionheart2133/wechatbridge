@@ -551,11 +551,31 @@ def _snapshot_regular_files(roots: list) -> dict:
             continue
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             # Exclude internal metadata directories in-place BEFORE counting
-            # this dir — sensitive dir trees (.pig/.pi/.codex/…) must never
+            # this dir — sensitive dir trees (.pig/.pi/.codex/…) and non-scratch
+            # .gemini subtrees (brain/log/conversations/annotations) must never
             # consume the dir/file budget or contribute entries.
-            dirnames[:] = [
-                d for d in dirnames if d not in _SNAPSHOT_SKIP_DIR_NAMES
-            ]
+            try:
+                rel = os.path.relpath(dirpath, root)
+            except ValueError:
+                rel = "."
+            if rel == ".":
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d not in _SNAPSHOT_SKIP_DIR_NAMES
+                    and d not in _SENSITIVE_ARTIFACT_DIR_NAMES
+                    and (not d.startswith(".") or d == ".gemini")
+                ]
+            elif rel == ".gemini":
+                dirnames[:] = [d for d in dirnames if d == "antigravity-cli"]
+            elif rel == os.path.join(".gemini", "antigravity-cli"):
+                dirnames[:] = [d for d in dirnames if d == "scratch"]
+            else:
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d not in _SNAPSHOT_SKIP_DIR_NAMES
+                    and d not in _SENSITIVE_ARTIFACT_DIR_NAMES
+                    and not d.startswith(".")
+                ]
             parts = os.path.normpath(dirpath).split(os.sep)
             if any(p in _SENSITIVE_ARTIFACT_DIR_NAMES for p in parts):
                 # Really prune: .grok/.dsh/… are not in _SNAPSHOT_SKIP_DIR_NAMES,
@@ -568,6 +588,10 @@ def _snapshot_regular_files(roots: list) -> dict:
                 return _abort("directory-count", root, dirpath)
             if time.monotonic() - t_start > _MAX_SCAN_TIME:
                 return _abort("scan-time", root, dirpath)
+            if rel in (".gemini", os.path.join(".gemini", "antigravity-cli")):
+                # Intermediate containers leading to .gemini/antigravity-cli/scratch:
+                # never collect or count credentials/logs inside them.
+                continue
             for fn in filenames:
                 file_count += 1
                 if file_count > _MAX_FILES:
@@ -613,6 +637,9 @@ def collect_session_fallback_artifacts(
         return []
     if not sess_real or not os.path.isdir(sess_real):
         return []
+    inbound_dirs = [
+        os.path.join(sess_real, d) for d in _INBOUND_MEDIA_DIR_NAMES
+    ]
     fallback = []
     for fp, fmtime in _snapshot_regular_files([sess_real]).items():
         prev = snapshot_before.get(fp)
@@ -621,6 +648,10 @@ def collect_session_fallback_artifacts(
             # mtime is not clearly older than the turn start (mtime granularity
             # may lag ``time.time()`` slightly on some filesystems).
             if fmtime < t0 - 2.0:
+                continue
+            # Inbound media saved just before turn start must never be echoed back
+            # even if snapshot_before was empty/aborted.
+            if any(path_is_under(fp, d) and fp != d for d in inbound_dirs) and fmtime <= t0:
                 continue
         elif fmtime <= prev:
             continue
@@ -649,6 +680,9 @@ def collect_session_fallback_artifacts(
     return fallback
 
 
+_INBOUND_MEDIA_DIR_NAMES = frozenset({"images", "files"})
+
+
 def merge_artifact_groups(*groups) -> list:
     """Dedupe (name, path) tuples by realpath, preserve first-seen order."""
     merged = []
@@ -671,6 +705,121 @@ def merge_artifact_groups(*groups) -> list:
 
 _AT_TOKEN_RE = re.compile(r"@([^\s@。，！？；、：”’'\"）)\]\}>》」』〉…]+)")
 _AT_TRAILING_PUNCT = ".,!?;:)>]}'\""
+
+
+def extract_prompt_referenced_paths(
+    prompt: str,
+    session_dir: str,
+    extra_roots: list[str] | None = None,
+) -> set[str]:
+    """Return canonical realpaths of existing files referenced via ``@<path>`` in *prompt*."""
+    if not prompt or not session_dir:
+        return set()
+
+    allowed_roots = [session_dir]
+    if extra_roots:
+        allowed_roots.extend(r for r in extra_roots if r)
+
+    refs: set[str] = set()
+    for m in _AT_TOKEN_RE.finditer(prompt):
+        clean_token = m.group(1).rstrip(_AT_TRAILING_PUNCT)
+        candidate = unquote(clean_token).replace("\\", "/")
+        if not candidate:
+            continue
+        p = candidate
+        if p.startswith("file://"):
+            p = p[len("file://"):]
+        elif p.startswith("file:"):
+            p = p[len("file:"):]
+        elif "://" in p:
+            continue
+
+        if p == "~":
+            p = session_dir
+        elif p.startswith("~/"):
+            p = os.path.join(session_dir, p[2:])
+
+        if not os.path.isabs(p):
+            target_path = os.path.normpath(os.path.join(session_dir, p))
+        else:
+            target_path = os.path.normpath(p)
+
+        if not any(path_is_under(target_path, root) for root in allowed_roots):
+            continue
+        try:
+            real = os.path.realpath(target_path)
+            if os.path.isfile(real):
+                refs.add(real)
+        except OSError:
+            continue
+    return refs
+
+
+def filter_turn_extracted_artifacts(
+    artifacts: list[tuple[str, str]],
+    session_dir: str,
+    snapshot_before: dict,
+    t0: float,
+    prompt: str = "",
+    extra_roots: list[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Filter out inbound user files and stale pre-existing files echoed in stdout.
+
+    Keeps artifacts that were created or modified during this turn, while
+    allowing freshly staged files created immediately before ``t0`` (outside
+    inbound ``images/`` & ``files/`` directories and not referenced in *prompt*).
+    """
+    if not artifacts:
+        return []
+
+    sess_real = ""
+    if session_dir:
+        try:
+            sess_real = os.path.realpath(session_dir)
+        except OSError:
+            sess_real = ""
+
+    inbound_dirs = (
+        [os.path.join(sess_real, d) for d in _INBOUND_MEDIA_DIR_NAMES]
+        if sess_real
+        else []
+    )
+    prompt_paths = (
+        extract_prompt_referenced_paths(prompt, session_dir, extra_roots)
+        if (prompt and session_dir)
+        else set()
+    )
+
+    kept: list[tuple[str, str]] = []
+    for name, path in artifacts:
+        try:
+            real = os.path.realpath(path)
+            cur_mtime = os.path.getmtime(real)
+        except OSError:
+            continue
+
+        prev = snapshot_before.get(real) if snapshot_before else None
+        is_inbound = (real in prompt_paths) or any(
+            path_is_under(real, d) and real != d for d in inbound_dirs
+        )
+
+        if is_inbound:
+            if prev is not None and cur_mtime <= prev:
+                logger.debug("Skipping unchanged inbound artifact: %s", real)
+                continue
+            if prev is None and (real in prompt_paths or cur_mtime <= t0):
+                logger.debug("Skipping inbound artifact: %s", real)
+                continue
+        else:
+            if prev is not None and cur_mtime <= prev and cur_mtime < t0 - 2.0:
+                logger.debug("Skipping stale unchanged artifact: %s", real)
+                continue
+            if prev is None and cur_mtime < t0 - 2.0:
+                logger.debug("Skipping stale pre-existing artifact: %s", real)
+                continue
+
+        kept.append((name, path))
+    return kept
 
 
 def _sanitize_prompt_at_paths(

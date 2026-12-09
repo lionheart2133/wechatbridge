@@ -43,6 +43,14 @@ TYPING_START = 1
 TYPING_STOP = 2
 
 
+def _is_retryable_upload_error(exc: Exception) -> bool:
+    """Return True if *exc* represents a transient CDN/network failure worth retrying."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status >= 500 or status == 429
+    return isinstance(exc, (httpx.TimeoutException, httpx.RequestError))
+
+
 def media_type_for_path(path: str) -> int:
     """Return MEDIA_IMAGE or MEDIA_FILE for a local path based on guessed MIME.
 
@@ -731,11 +739,10 @@ class ILinkClient:
 
         rawsize = len(plaintext)
         rawfilemd5 = hashlib.md5(plaintext).hexdigest()
-        filekey = os.urandom(16).hex()
         aes_key = os.urandom(16)
         logger.debug(
-            "send_media: rawsize=%d rawfilemd5=%s filekey=%s aes_key=%.8s...",
-            rawsize, rawfilemd5, filekey, aes_key.hex(),
+            "send_media: rawsize=%d rawfilemd5=%s aes_key=%.8s...",
+            rawsize, rawfilemd5, aes_key.hex(),
         )
         ciphertext = _encrypt_aes_ecb(plaintext, aes_key)
         del plaintext
@@ -744,38 +751,54 @@ class ILinkClient:
         # Determine media_type from mime (only common rasters → IMAGE)
         media_type = media_type_for_path(path)
 
-        # Get CDN upload URL
-        upload_param, upload_full_url = await self.get_upload_url(
-            to_user_id=to_user_id,
-            baseurl=baseurl,
-            bot_token=bot_token,
-            media_type=media_type,
-            filekey=filekey,
-            rawsize=rawsize,
-            rawfilemd5=rawfilemd5,
-            filesize=filesize,
-            aeskey_hex=aes_key.hex(),
-        )
+        max_attempts = max(1, int(getattr(config, "cdn_upload_retries", 3) or 3))
+        base_delay = 2.0
+        encrypt_query_param = ""
+        for attempt in range(1, max_attempts + 1):
+            # Fresh filekey per attempt so the CDN issues a fresh taskid/session.
+            filekey = os.urandom(16).hex()
+            try:
+                upload_param, upload_full_url = await self.get_upload_url(
+                    to_user_id=to_user_id,
+                    baseurl=baseurl,
+                    bot_token=bot_token,
+                    media_type=media_type,
+                    filekey=filekey,
+                    rawsize=rawsize,
+                    rawfilemd5=rawfilemd5,
+                    filesize=filesize,
+                    aeskey_hex=aes_key.hex(),
+                )
 
-        # Prefer upload_full_url (direct CDN), fall back to constructed CDN URL
-        # from upload_param (reference: weixin.py _cdn_upload_url).
-        if upload_full_url:
-            upload_url = upload_full_url
-        elif upload_param:
-            upload_url = (
-                f"{config.cdn_base_url}/upload"
-                f"?encrypted_query_param={quote(upload_param, safe='')}"
-                f"&filekey={quote(filekey, safe='')}"
-            )
-        else:
-            raise RuntimeError(
-                "getUploadUrl returned neither upload_param nor upload_full_url"
-            )
+                # Prefer upload_full_url (direct CDN), fall back to constructed CDN URL
+                # from upload_param (reference: weixin.py _cdn_upload_url).
+                if upload_full_url:
+                    upload_url = upload_full_url
+                elif upload_param:
+                    upload_url = (
+                        f"{config.cdn_base_url}/upload"
+                        f"?encrypted_query_param={quote(upload_param, safe='')}"
+                        f"&filekey={quote(filekey, safe='')}"
+                    )
+                else:
+                    raise RuntimeError(
+                        "getUploadUrl returned neither upload_param nor upload_full_url"
+                    )
 
-        # Upload ciphertext
-        encrypt_query_param = await self.upload_ciphertext(
-            upload_url=upload_url, ciphertext=ciphertext
-        )
+                encrypt_query_param = await self.upload_ciphertext(
+                    upload_url=upload_url, ciphertext=ciphertext
+                )
+                break
+            except Exception as e:
+                if attempt < max_attempts and _is_retryable_upload_error(e):
+                    delay = min(base_delay * (2 ** (attempt - 1)) * random.uniform(0.7, 1.3), 15.0)
+                    logger.warning(
+                        "CDN media upload failed for %s (attempt %d/%d, %s): %s; retrying in %.2fs",
+                        os.path.basename(path), attempt, max_attempts, type(e).__name__, e, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
         # Build media item
         # Key encoding: base64(aes_key.hex()) — NOT base64(raw_bytes).
